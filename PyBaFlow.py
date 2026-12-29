@@ -1,12 +1,12 @@
 """
-HCRSW  -  v3.1  (design overhaul)
+PyBaFlow  -  v3.2  (Python + VBA automation hub)
 =============================================
 A Windows desktop automation hub for saving, editing, testing, scheduling and
 running Python scripts and VBA macros (built with customtkinter).
 
 REQUIRED : customtkinter, pandas, openpyxl, Pillow
 OPTIONAL : pywin32 (VBA runs)        send2trash (recycle-bin deletes)
-           keyring (saved AI key)    pystray (system tray)
+           pystray (system tray)
            plyer (desktop toasts)    tkinterdnd2 (drag & drop files)
            ruff / pyflakes / black   (lint + format in the editor)
 Every optional package degrades gracefully - the app never crashes without it.
@@ -42,8 +42,6 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -61,12 +59,12 @@ except Exception:  # noqa: BLE001
     DND_FILES = None
     HAS_DND = False
 
-APP_NAME = "HCRSW"
-APP_VERSION = "3.1"
+APP_NAME = "PyBaFlow"
+APP_VERSION = "3.2"
 IS_WIN = os.name == "nt"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
 SANDBOX_KEY = "__sandbox__"
-KEYRING_SERVICE = "FinprimesEngine"
+
 
 
 # =============================================================================
@@ -103,7 +101,6 @@ class Config:
         "python_path": "",
         "glitch": True,
         "glitch_level": "Normal",
-        "ai_model": "claude-sonnet-5-5",
     }
 
     def __init__(self):
@@ -2336,7 +2333,7 @@ def ask_schedule(parent, targets: list, existing: dict | None = None):
         v = tk.BooleanVar(value=i in picked)
         ctk.CTkCheckBox(days_row, text=name, variable=v, width=60, checkbox_width=18, checkbox_height=18).pack(side="left")
         day_vars.append(v)
-    make_label(dlg, "Runs only while HCRSW is open (it can live in the system tray).", 11, muted=True
+    make_label(dlg, "Runs only while PyBaFlow is open (it can live in the system tray).", 11, muted=True
                ).pack(anchor="w", padx=24, pady=(12, 0))
     err = make_label(dlg, "", 11)
     err.configure(text_color=COLOR_DANGER_HOVER)
@@ -2610,145 +2607,6 @@ def show_versions(parent, filename: str, current: str, on_restore) -> None:
             dlg.close()
 
     make_button(row, "Restore into editor", restore, "primary", 170).pack(side="right", padx=8)
-
-
-# ---- Claude API assistant -----------------------------------------------------
-_SESSION_KEY = {"key": ""}
-AI_KEYRING_NAME = "__anthropic_api_key__"
-
-
-def get_api_key() -> str:
-    if _SESSION_KEY["key"]:
-        return _SESSION_KEY["key"]
-    if os.environ.get("ANTHROPIC_API_KEY"):
-        return os.environ["ANTHROPIC_API_KEY"]
-    kr = try_import("keyring")
-    if kr:
-        try:
-            return kr.get_password(KEYRING_SERVICE, AI_KEYRING_NAME) or ""
-        except Exception:  # noqa: BLE001
-            return ""
-    return ""
-
-
-def set_api_key(key: str, persist: bool) -> None:
-    _SESSION_KEY["key"] = key
-    if persist:
-        kr = try_import("keyring")
-        if kr:
-            kr.set_password(KEYRING_SERVICE, AI_KEYRING_NAME, key)
-
-
-def call_claude(prompt: str, system: str, timeout: int = 120) -> str:
-    key = get_api_key()
-    if not key:
-        raise RuntimeError("No API key yet. Add one in Settings ▸ AI assistant.")
-    body = json.dumps({"model": CFG["ai_model"], "max_tokens": 4096, "system": system,
-                       "messages": [{"role": "user", "content": prompt}]}).encode("utf-8")
-    req = urllib.request.Request("https://api.anthropic.com/v1/messages", data=body, method="POST", headers={
-        "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:400]
-        raise RuntimeError(f"API error {exc.code}: {detail}") from None
-    return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
-
-
-AI_ACTIONS = {
-    "Explain this code": "Explain clearly what this script does, step by step, and point out risks.",
-    "Find & fix bugs": "Find bugs and fix them. Return the COMPLETE corrected script in one fenced code block, "
-                       "then a short bullet list of what you changed.",
-    "Generate from description": "Write a complete script that does what my instruction says. Return it in one fenced code block.",
-    "Add comments & docstrings": "Add helpful comments and docstrings without changing behaviour. Return the full script in one fenced code block.",
-    "Optimize (pandas / speed)": "Optimize this for speed and readability (vectorized pandas, no needless loops). "
-                                 "Return the full script in one fenced code block and explain the gains briefly.",
-}
-
-
-def extract_code_block(text: str) -> str | None:
-    m = re.search(r"```(?:python|py|vba|vb|basic)?\s*\n(.*?)```", text, re.S | re.I)
-    return m.group(1).rstrip() + "\n" if m else None
-
-
-def show_ai_assistant(parent, mode: str, get_code, get_last_error, on_replace, on_insert) -> None:
-    dlg = Modal(parent, "AI Assist", 900, 680, modal=False)
-    make_label(dlg, "✨ AI Assist (Claude)", 16, True).pack(anchor="w", padx=20, pady=(16, 0))
-    make_label(dlg, "Your code is sent to Anthropic's API when you press Ask. Avoid pasting secrets or client data.",
-               11, muted=True).pack(anchor="w", padx=20, pady=(0, 8))
-    top = ctk.CTkFrame(dlg, fg_color="transparent")
-    top.pack(fill="x", padx=20)
-    action = tk.StringVar(value=list(AI_ACTIONS)[0])
-    ctk.CTkOptionMenu(top, values=list(AI_ACTIONS), variable=action, width=240, fg_color=COLOR_SIDEBAR,
-                      button_color=COLOR_BORDER).pack(side="left")
-    inc_err = tk.BooleanVar(value=True)
-    ctk.CTkCheckBox(top, text="Include last run error", variable=inc_err, checkbox_width=18, checkbox_height=18
-                    ).pack(side="left", padx=16)
-    instr = make_entry(dlg, "Extra instruction (required for 'Generate from description')", width=800)
-    instr.pack(fill="x", padx=20, pady=10)
-    out = ctk.CTkTextbox(dlg, fg_color=COLOR_CONSOLE_BG, font=(FONT_MONO, 12), border_width=1,
-                         border_color=COLOR_BORDER, wrap="word")
-    out.pack(fill="both", expand=True, padx=20)
-    status = make_label(dlg, "", 11, muted=True)
-    status.pack(anchor="w", padx=20, pady=4)
-    result = {"text": ""}
-
-    def set_out(text):
-        result["text"] = text
-        out.configure(state="normal")
-        out.delete("1.0", "end")
-        out.insert("1.0", text)
-
-    def ask():
-        act = action.get()
-        code = get_code()
-        if act != "Generate from description" and not code.strip():
-            status.configure(text="The editor is empty.")
-            return
-        if act == "Generate from description" and not instr.get().strip():
-            status.configure(text="Type what the script should do first.")
-            return
-        prompt = AI_ACTIONS[act] + "\n\n"
-        if instr.get().strip():
-            prompt += f"My instruction: {instr.get().strip()}\n\n"
-        if code.strip() and act != "Generate from description":
-            prompt += f"Language: {mode}\n\n```\n{code}\n```\n"
-        err = get_last_error() if inc_err.get() else ""
-        if err:
-            prompt += f"\nLast run error output:\n```\n{err[-3000:]}\n```\n"
-        system = ("You are a senior automation engineer helping a finance/Excel developer. Prefer pandas and openpyxl for "
-                  f"Python. The language is {mode}. Be concise and correct.")
-        status.configure(text="Thinking…")
-        ask_btn.configure(state="disabled")
-
-        def done(kind, val):
-            ask_btn.configure(state="normal")
-            if kind == "ok":
-                set_out(val)
-                status.configure(text="Done. Use the buttons below to apply the code block.")
-            else:
-                status.configure(text=f"Failed: {val}")
-
-        run_bg(dlg, lambda: call_claude(prompt, system), done)
-
-    row = ctk.CTkFrame(dlg, fg_color="transparent")
-    row.pack(fill="x", padx=20, pady=(4, 14))
-    ask_btn = make_button(row, "✨ Ask", ask, "primary", 100)
-    ask_btn.pack(side="left")
-
-    def apply(kind):
-        code = extract_code_block(result["text"])
-        if code is None:
-            status.configure(text="No code block found in the answer.")
-            return
-        (on_replace if kind == "replace" else on_insert)(code)
-        status.configure(text="Applied to the editor.")
-
-    make_button(row, "Replace editor", lambda: apply("replace"), "outline", 130).pack(side="left", padx=8)
-    make_button(row, "Insert at cursor", lambda: apply("insert"), "ghost", 130).pack(side="left")
-    make_button(row, "Close", dlg.close, "ghost", 90).pack(side="right")
-    make_button(row, "Copy answer", lambda: (dlg.clipboard_clear(), dlg.clipboard_append(result["text"])), "ghost", 110).pack(side="right", padx=8)
 
 
 # ---- command palette ----------------------------------------------------------
@@ -3115,7 +2973,7 @@ class ConsolePanel(ctk.CTkFrame):
         self.search = make_entry(head, "Search output…", width=180)
         self.search.pack(side="right", padx=4)
         self.search.bind("<Return>", lambda e: self.find(1))
-        terminal_chrome(self, "hcrsw ~ live-output  —  streaming stdout / stderr").pack(fill="x", pady=(0, 4))
+        terminal_chrome(self, "pybaflow ~ live-output  —  streaming stdout / stderr").pack(fill="x", pady=(0, 4))
         self.tabview = ctk.CTkTabview(self, fg_color=COLOR_CONSOLE_BG, segmented_button_fg_color=COLOR_SIDEBAR,
                                       segmented_button_selected_color=COLOR_ACCENT,
                                       segmented_button_selected_hover_color=COLOR_ACCENT_HOVER,
@@ -3329,11 +3187,11 @@ class LoginOverlay(ctk.CTkFrame):
         head = ctk.CTkFrame(right, fg_color="transparent")
         head.pack(anchor="w", fill="x")
         ctk.CTkLabel(head, text="", image=icon_tile("bolt", 40, (COLOR_ACCENT, COLOR_ACCENT2))).pack(side="left")
-        wm = gradient_wordmark("HCRSW", 17, COLOR_ACCENT, COLOR_ACCENT2, spacing=1)
+        wm = gradient_wordmark("PyBaFlow", 17, COLOR_ACCENT, COLOR_ACCENT2, spacing=1)
         if wm is not None:
             ctk.CTkLabel(head, text="", image=wm).pack(side="left", padx=10)
         else:
-            make_label(head, "HCRSW", 18, True, text_color=COLOR_ACCENT).pack(side="left", padx=10)
+            make_label(head, "PyBaFlow", 18, True, text_color=COLOR_ACCENT).pack(side="left", padx=10)
         self.terminal_line = ctk.CTkLabel(right, text="> secure_shell --unlock_", text_color=COLOR_ACCENT2,
                                           font=ctk.CTkFont(family=FONT_MONO, size=12))
         self.terminal_line.pack(anchor="w", pady=(20, 0))
@@ -4351,7 +4209,6 @@ class ViewsMixin:
                                           font=ctk.CTkFont(family=FONT_FAMILY, size=12, weight="bold"),
                                           command=lambda: self.set_editor_mode("vba"))
         self.btn_mode_vba.pack(side="left", padx=4)
-        make_button(bar, "✨ AI Assist", self.open_ai, "outline", 110).pack(side="right", padx=12)
         self.snippet_menu = ctk.CTkOptionMenu(bar, values=list(SNIPPETS["python"]), command=self.insert_snippet, width=210,
                                               fg_color=COLOR_BG_MAIN, button_color=COLOR_BORDER)
         self.snippet_menu.set("Snippets")
@@ -4486,14 +4343,6 @@ class ViewsMixin:
         self.update_dirty()
         self.toast("Version restored into the editor (not saved yet).", "info")
 
-    def open_ai(self):
-        show_ai_assistant(self, "Python" if self.editor_mode == "python" else "VBA", self.editor.get,
-                          lambda: self.last_error_text, self._ai_replace, self.editor.insert_at_cursor)
-
-    def _ai_replace(self, code: str):
-        self.editor.set(code)
-        self.update_dirty()
-
     def format_editor(self):
         code = self.editor.get()
         if not code.strip():
@@ -4609,7 +4458,7 @@ class ViewsMixin:
         self.btn_sb_stop.pack(side="right")
         self.btn_sb_run = make_button(tools, "▶ Run Test", self.run_sandbox_test, "success", 120)
         self.btn_sb_run.pack(side="right", padx=8)
-        wrap, self.test_console = make_terminal(v, "hcrsw ~ sandbox  —  nothing here is saved to history")
+        wrap, self.test_console = make_terminal(v, "pybaflow ~ sandbox  —  nothing here is saved to history")
         wrap.grid(row=2, column=0, sticky="nsew")
         self.sandbox_missing: list = []
 
@@ -4626,7 +4475,7 @@ class ViewsMixin:
         self.test_console.configure(state="disabled")
         self.editor.clear_marks()
         try:
-            shutil.rmtree(Path(tempfile.gettempdir()) / "hcrsw_sandbox", ignore_errors=True)
+            shutil.rmtree(Path(tempfile.gettempdir()) / "pybaflow_sandbox", ignore_errors=True)
         except Exception:  # noqa: BLE001
             pass
 
@@ -4751,7 +4600,7 @@ class ViewsMixin:
                 self.sb(f"❌ Fix the syntax error first - line {exc.lineno}: {exc.msg}\n", "error")
                 self.editor.mark_line(exc.lineno or 1)
                 return
-        folder = Path(tempfile.gettempdir()) / "hcrsw_sandbox"
+        folder = Path(tempfile.gettempdir()) / "pybaflow_sandbox"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / ("_sandbox.bas" if vba else "_sandbox.py")
         with open(path, "w", encoding="utf-8", newline="\r\n" if vba else "\n") as fh:
@@ -4931,7 +4780,7 @@ class ViewsMixin:
         v.grid_rowconfigure(1, weight=1)
         head = ctk.CTkFrame(v, fg_color="transparent")
         head.grid(row=0, column=0, sticky="ew")
-        make_label(head, "Schedules, pipelines and folder watchers run while HCRSW is open (tray keeps it alive)", 12, muted=True).pack(side="left")
+        make_label(head, "Schedules, pipelines and folder watchers run while PyBaFlow is open (tray keeps it alive)", 12, muted=True).pack(side="left")
         tabs = ctk.CTkTabview(v, fg_color=COLOR_CARD_SURFACE, border_width=1, border_color=COLOR_BORDER,
                               segmented_button_selected_color=COLOR_ACCENT, segmented_button_selected_hover_color=COLOR_ACCENT_HOVER,
                               segmented_button_unselected_color=COLOR_SIDEBAR, segmented_button_fg_color=COLOR_SIDEBAR,
@@ -5103,7 +4952,6 @@ class ViewsMixin:
         ("Pillow", "PIL", "images (login artwork, tray icon)", True),
         ("pywin32", "win32com", "run VBA macros through Excel", False),
         ("send2trash", "send2trash", "deletes go to the Recycle Bin", False),
-        ("keyring", "keyring", "saves your AI API key securely", False),
         ("pystray", "pystray", "minimize to system tray", False),
         ("plyer", "plyer", "desktop notifications when long runs finish", False),
         ("tkinterdnd2", "tkinterdnd2", "drag & drop files onto scripts", False),
@@ -5335,24 +5183,6 @@ class ViewsMixin:
         self.pw_new2.pack(side="left")
         make_button(r, "Change", self.change_password, "primary", 90).pack(side="left", padx=8)
 
-        # AI
-        b = section("✨ AI assistant (Claude API)", "Used by the ✨ AI Assist button in Script Builder. Code you send is processed by "
-                                                    "Anthropic's API.")
-        r = row(b)
-        make_label(r, "Model", 12, True).pack(side="left", padx=(0, 12))
-        self.set_model = make_entry(r, width=240)
-        self.set_model.pack(side="left")
-        self.set_model.insert(0, CFG["ai_model"])
-        make_button(r, "Save model", self.save_model, "ghost", 110).pack(side="left", padx=8)
-        r = row(b)
-        make_label(r, "API key", 12, True).pack(side="left", padx=(0, 20))
-        self.set_key = make_entry(r, "sk-ant-…", width=340, show="•")
-        self.set_key.pack(side="left")
-        make_button(r, "Save securely", lambda: self.save_key(True), "primary", 120).pack(side="left", padx=8)
-        make_button(r, "This session only", lambda: self.save_key(False), "ghost", 140).pack(side="left")
-        self.key_status = make_label(b, "", 11, muted=True)
-        self.key_status.pack(anchor="w")
-
         # data
         b = section("🧰 Data & maintenance")
         r = row(b)
@@ -5365,9 +5195,7 @@ class ViewsMixin:
     def refresh_settings(self):
         if not self.ready:
             return
-        has = bool(get_api_key())
-        self.key_status.configure(text="✔ An API key is available." if has else "No API key set yet.",
-                                  text_color="#3fb950" if has else COLOR_TEXT_MUTED)
+        return
 
     # ---- settings actions ------------------------------------------------------
     def set_cfg(self, key, value):
@@ -5453,25 +5281,6 @@ class ViewsMixin:
             e.delete(0, "end")
         self.toast("Master password changed", "success")
 
-    def save_model(self):
-        CFG["ai_model"] = self.set_model.get().strip() or CFG.DEFAULTS["ai_model"]
-        CFG.save()
-        self.toast("Model saved", "success", 1400)
-
-    def save_key(self, persist: bool):
-        key = self.set_key.get().strip()
-        if not key:
-            self.toast("Paste an API key first.", "warning")
-            return
-        try:
-            set_api_key(key, persist)
-            self.toast("API key saved securely" if persist and try_import("keyring") else "API key kept for this session", "success")
-        except Exception as exc:  # noqa: BLE001
-            set_api_key(key, False)
-            self.toast(f"Could not store it securely ({exc}); using it for this session only.", "warning", 5000)
-        self.set_key.delete(0, "end")
-        self.refresh_settings()
-
     def _clear_all_history(self):
         if ask_confirm(self, "Clear ALL history?", "Every recorded run will be deleted.", "Clear", danger=True):
             self.db.clear_runs()
@@ -5497,7 +5306,7 @@ else:
         dnd_ok = False
 
 
-class HCRSWDashboard(ViewsMixin, BaseRoot):
+class PyBaFlowDashboard(ViewsMixin, BaseRoot):
     NAV_GROUPS = [
         ("MAIN", [("home", "home", "Overview"), ("cmd", "rocket", "Command Center")]),
         ("BUILD", [("builder", "code", "Script Builder"), ("test", "flask", "Test Run Sandbox")]),
@@ -5732,11 +5541,11 @@ class HCRSWDashboard(ViewsMixin, BaseRoot):
         ctk.CTkLabel(brand, text="", image=icon_tile("bolt", 44, (COLOR_ACCENT, COLOR_ACCENT2))).pack(side="left")
         txt = ctk.CTkFrame(brand, fg_color="transparent")
         txt.pack(side="left", padx=12)
-        wm = gradient_wordmark("HCRSW", 21, COLOR_ACCENT, COLOR_ACCENT2, spacing=1)
+        wm = gradient_wordmark("PyBaFlow", 21, COLOR_ACCENT, COLOR_ACCENT2, spacing=1)
         if wm is not None:
             ctk.CTkLabel(txt, text="", image=wm, height=26).pack(anchor="w")
         else:
-            make_label(txt, "HCRSW", 18, True, text_color=COLOR_ACCENT).pack(anchor="w")
+            make_label(txt, "PyBaFlow", 18, True, text_color=COLOR_ACCENT).pack(anchor="w")
         ctk.CTkLabel(txt, text=f"AUTOMATION ENGINE  ·  v{APP_VERSION}", text_color=COLOR_TEXT_MUTED,
                      font=ctk.CTkFont(family=FONT_MONO, size=9, weight="bold")).pack(anchor="w")
         self.nav_items = {}
@@ -6219,10 +6028,10 @@ class HCRSWDashboard(ViewsMixin, BaseRoot):
             d.ellipse((2, 2, 62, 62), fill=COLOR_BG_MAIN)
             d.polygon([(36, 6), (16, 36), (30, 36), (24, 58), (48, 26), (33, 26)], fill=COLOR_ACCENT)
             menu = pystray.Menu(
-                pystray.MenuItem("Open HCRSW", lambda: self.after(0, self.show_window), default=True),
+                pystray.MenuItem("Open PyBaFlow", lambda: self.after(0, self.show_window), default=True),
                 pystray.MenuItem("Lock", lambda: self.after(0, self.lock_now)),
                 pystray.MenuItem("Quit", lambda: self.after(0, self.quit_app)))
-            self.tray = pystray.Icon("hcrsw", img, APP_NAME, menu)
+            self.tray = pystray.Icon("pybaflow", img, APP_NAME, menu)
             self.tray.run_detached()
             return True
         except Exception as exc:  # noqa: BLE001
@@ -6260,7 +6069,7 @@ class HCRSWDashboard(ViewsMixin, BaseRoot):
 
 
 def main():
-    app = HCRSWDashboard()
+    app = PyBaFlowDashboard()
     app.mainloop()
 
 

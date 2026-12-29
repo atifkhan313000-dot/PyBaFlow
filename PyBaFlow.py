@@ -3794,7 +3794,7 @@ class ViewsMixin:
         ov = self.db.overview()
         n_scripts = len(self.list_script_files())
         self.hero.set_text("mission control", f"{greet}, commander",
-                           f"{n_scripts} scripts ready  ·  {ov['runs_today']} runs today  ·  workspace {workspace_dir()}")
+                           f"{n_scripts} scripts ready  ·  {ov['runs_today']} runs today  ·  workspace: {workspace_dir().name}")
         self.stat_labels["scripts"][0].configure(text=str(n_scripts))
         self.stat_labels["scripts"][1].configure(text=f"{len(self.db.schedules())} schedules · {len(self.db.pipelines())} pipelines")
         self.stat_labels["today"][0].configure(text=str(ov["runs_today"]))

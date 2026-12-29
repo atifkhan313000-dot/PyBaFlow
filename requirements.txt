@@ -1,0 +1,13 @@
+# Required
+customtkinter>=5.2
+pandas>=2.0
+openpyxl>=3.1
+Pillow>=10.0
+
+# Optional (the app works without them)
+# pywin32       -> run Excel VBA macros (Windows only)
+# send2trash    -> deletes go to the Recycle Bin
+# pystray       -> minimize to the system tray
+# plyer         -> desktop notifications when long runs finish
+# tkinterdnd2   -> drag & drop files onto scripts
+# ruff, pyflakes, black -> lint and format in the editor

@@ -53,17 +53,28 @@ def workspace_scripts() -> list:
 def resolve_script(name: str) -> Path | None:
     """Find a script by path, by file name in the workspace, or by name without extension."""
     p = Path(name)
-    if p.is_file():
-        return p.resolve()
+    if p.is_file() and (p.parent != Path(".") or not (workspace_dir() / name).is_file()):
+        return _real_case(p.resolve())
     ws = workspace_dir()
     for cand in (ws / name, *(ws / (name + ext) for ext in SCRIPT_EXTS)):
         if cand.is_file():
-            return cand
+            return _real_case(cand)
     lower = name.lower()
     for n in workspace_scripts():
         if Path(n).stem.lower() == lower:
             return ws / n
     return None
+
+
+def _real_case(path: Path) -> Path:
+    """Windows ignores letter case: return the file's name exactly as it is on disk."""
+    try:
+        for entry in path.parent.iterdir():
+            if entry.name.lower() == path.name.lower():
+                return entry
+    except OSError:
+        pass
+    return path
 
 
 def parse_param_args(tokens: list) -> dict:

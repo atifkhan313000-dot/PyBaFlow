@@ -3,8 +3,10 @@ customtkinter>=5.2
 pandas>=2.0
 openpyxl>=3.1
 Pillow>=10.0
+cryptography>=44   # secrets vault (Argon2id + AES-GCM)
 
 # Optional (the app works without them)
+# pip>=26        -> lets PyBaFlow skip package releases younger than 7 days (blocks most hijacked releases)
 # pywin32       -> run Excel VBA macros (Windows only)
 # send2trash    -> deletes go to the Recycle Bin
 # pystray       -> minimize to the system tray

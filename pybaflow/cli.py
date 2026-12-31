@@ -17,6 +17,7 @@ Safety and audit tools (all offline):
     python -m pybaflow undo <script> [--dry-run]
     python -m pybaflow diff old.xlsx new.xlsx
     python -m pybaflow explain <run id>
+    python -m pybaflow evidence <run id>        # zip: log, receipt, hashes, packages
     python -m pybaflow when "last working day of the month at 18:00"
 
 Script parameters (argparse arguments or '# @param' header lines) are passed as
@@ -318,6 +319,19 @@ def cmd_explain(args) -> int:
     return 0
 
 
+def cmd_evidence(args) -> int:
+    from .evidence import build, find_receipt
+    db = Database(DB_FILE)
+    run = db.get_run(args.run_id)
+    if not run:
+        print(f"No run #{args.run_id}.", file=sys.stderr)
+        return 2
+    rec = find_receipt(RECEIPTS_FILE, run["id"], run["script"], run["started"])
+    dest = build(run, resolve_script(run["script"]), rec, args.out or (workspace_dir() / "outputs" / "evidence"))
+    print(f"Evidence pack: {dest}" + ("" if rec else "  (no receipt found for this run)"))
+    return 0
+
+
 def cmd_when(args) -> int:
     from datetime import datetime
     from . import smartcal
@@ -368,6 +382,9 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("-n", type=int, default=60, help="how many changed cells to list")
     e = sub.add_parser("explain", help="explain a failed run in plain English")
     e.add_argument("run_id", type=int)
+    ev = sub.add_parser("evidence", help="zip an evidence pack for a run (log, receipt, hashes)")
+    ev.add_argument("run_id", type=int)
+    ev.add_argument("--out", help="folder for the zip (default: outputs/evidence)")
     w = sub.add_parser("when", help="test a plain-English schedule and show the next run times")
     w.add_argument("rule", nargs="+")
     w.add_argument("-n", type=int, default=5)
@@ -396,4 +413,4 @@ def main(argv: list | None = None) -> int:
         return 0
     return {"list": cmd_list, "params": cmd_params, "history": cmd_history, "scan": cmd_scan,
             "check-package": cmd_check_package, "hooks": cmd_hooks, "receipts": cmd_receipts, "undo": cmd_undo,
-            "diff": cmd_diff, "explain": cmd_explain, "when": cmd_when}[args.cmd](args)
+            "diff": cmd_diff, "explain": cmd_explain, "when": cmd_when, "evidence": cmd_evidence}[args.cmd](args)

@@ -189,11 +189,19 @@ def test_runner_gives_only_requested_secrets_and_masks_them(tmp_path, monkeypatc
     logs = []
     db = Database(tmp_path / "s.db")
     res = ScriptRunner(lambda e: logs.append(e), db).execute("uses_secret.py", "uses_secret.py", script, "python")
+    assert "key is None" in res.stdout                    # not approved yet: no secrets
+    from pybaflow.engine import approve_secrets
+    approve_secrets(db, script, ["API_KEY"])
+    res = ScriptRunner(lambda e: logs.append(e), db).execute("uses_secret.py", "uses_secret.py", script, "python")
     assert res.status == "success"
     assert "key is [SECRET]" in res.stdout and "other is None" in res.stdout
     stored = db.list_runs()[0]["id"]
     assert "super-secret" not in (db.get_run(stored)["stdout"])
     assert not any("super-secret" in str(e) for e in logs)
+    script.write_text(script.read_text() + "print('changed')\n", encoding="utf-8")
+    res = ScriptRunner(lambda e: logs.append(e), db).execute("uses_secret.py", "uses_secret.py", script, "python")
+    assert "key is None" in res.stdout                    # script edited: approval no longer valid
+    approve_secrets(db, script, ["API_KEY"])
     v.lock()
     res = ScriptRunner(lambda e: logs.append(e), db).execute("uses_secret.py", "uses_secret.py", script, "python")
     assert "key is None" in res.stdout                    # locked vault: nothing handed out
@@ -364,3 +372,20 @@ def test_dry_run_leaves_real_files_untouched(tmp_path, monkeypatch):
     assert "A1: 1 -> 2" in text and "Would create: out.txt" in text
     assert not (tmp_path / "ws" / "outputs" / "out.txt").exists()
     assert not (tmp_path / "rc.jsonl").exists()                           # no receipt for a dry run
+
+
+def test_evidence_pack(tmp_path):
+    import zipfile
+    from pybaflow import evidence
+    s = tmp_path / "job.py"
+    s.write_text("print(1)\n")
+    out = tmp_path / "o.csv"
+    out.write_text("a\n")
+    rec = receipts.append(tmp_path / "r.jsonl", script_path=s, script="job.py", status="success", exit_code=0,
+                          outputs=[out], run_id=7, started="2027-01-04 09:00:00")
+    run = {"id": 7, "script": "job.py", "status": "success", "exit_code": 0, "started": "2027-01-04 09:00:00",
+           "duration": 1.0, "source": "manual", "args": "[]", "outputs": "[]", "stdout": "ok", "stderr": ""}
+    assert evidence.find_receipt(tmp_path / "r.jsonl", 7, "job.py")["hash"] == rec["hash"]
+    z = evidence.build(run, s, rec, tmp_path / "ev")
+    names = zipfile.ZipFile(z).namelist()
+    assert {"run.json", "receipt.json", "outputs_now.json", "script/job.py", "packages.txt"} <= set(names)

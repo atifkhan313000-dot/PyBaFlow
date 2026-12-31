@@ -483,6 +483,23 @@ def _kill_tree(proc: subprocess.Popen) -> None:
             pass
 
 
+def _secrets_fingerprint(path: Path, names: list) -> str:
+    import hashlib as _h
+    return _h.sha256(Path(path).read_bytes() + ("|" + ",".join(sorted(names))).encode()).hexdigest()
+
+
+def secrets_approved(db, path: Path, names: list) -> bool:
+    """A script gets vault secrets only after the user approved exactly this script version + these names."""
+    try:
+        return db.kv_get(f"secrets-ok:{Path(path).name}") == _secrets_fingerprint(path, names)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def approve_secrets(db, path: Path, names: list) -> None:
+    db.kv_set(f"secrets-ok:{Path(path).name}", _secrets_fingerprint(path, names))
+
+
 def _paths_in(args, env_extra) -> list:
     """Existing files/folders mentioned in a run's arguments or parameters (these are what Undo protects)."""
     found = []
@@ -576,6 +593,10 @@ class ScriptRunner:
         if not vlt.unlocked:
             self._log(key, "[vault] locked - unlock PyBaFlow to give this script its secrets "
                            f"({', '.join(names)}).\n", "warning")
+            return {}
+        if not secrets_approved(self.db, Path(path), names):
+            self._log(key, f"[vault] {Path(path).name} asks for {', '.join(names)} but you haven't approved that "
+                           "for this version of the script. Run it by hand once to approve.\n", "warning")
             return {}
         env, missing = vlt.env_for(names)
         if env:
@@ -823,8 +844,8 @@ class ScriptRunner:
             self._log(key, f"[guard] could not scan: {exc}\n", "warning")
             return ""
         self.last_scan = rep
-        if not rep.findings:
-            return ""
+        if not rep.findings or (rep.level == "low" and not any(f.rule == "downloaded" for f in rep.findings)):
+            return ""                       # don't nag about harmless low findings on every run
         tag = {"high": "error", "medium": "warning"}.get(rep.level, "info")
         self._log(key, rep.summary() + "\n", tag)
         if rep.level == "high" and CFG["block_risky_scripts"]:

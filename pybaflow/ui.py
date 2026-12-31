@@ -3548,6 +3548,7 @@ class ViewsMixin:
         make_button(bar, "📊 Preview output", self.preview_run_outputs, "ghost", 140).pack(side="right", padx=8)
         make_button(bar, "▶ Re-run", self.rerun_selected, "success", 100).pack(side="right")
         make_button(bar, "↩ Undo run", self.undo_selected_run, "ghost", 110).pack(side="right", padx=8)
+        make_button(bar, "📦 Evidence pack", self.export_evidence, "ghost", 140).pack(side="right")
         self.hist_detail = make_console_box(bottom)
         self.hist_detail.pack(fill="both", expand=True)
         paned.add(top, minsize=140, stretch="always")
@@ -3649,6 +3650,21 @@ class ViewsMixin:
             return find_for_run(SNAPSHOT_DIR, run["script"], run["started"])
         except Exception:  # noqa: BLE001
             return None
+
+    def export_evidence(self):
+        run = self.selected_run
+        if not run:
+            self.toast("Pick a run first.", "info", 1600)
+            return
+        from .evidence import build, find_receipt
+        try:
+            rec = find_receipt(RECEIPTS_FILE, run["id"], run["script"], run["started"])
+            dest = build(run, workspace_dir() / run["script"], rec, output_dir() / "evidence")
+        except Exception as exc:  # noqa: BLE001
+            self.toast(f"Could not build the evidence pack: {exc}", "error", 5000)
+            return
+        self.toast(f"Evidence pack saved: {dest.name}", "success", 4000)
+        open_path(dest.parent)
 
     def undo_selected_run(self):
         run = self.selected_run
@@ -5025,6 +5041,8 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
             return
         if not self.guard_allows(filename, path, interactive):
             return
+        if interactive and filename.lower().endswith(".py"):
+            self.confirm_secrets(filename, path)
         params = self.script_params(filename)
         if interactive and params and values is None:
             vals = ask_params(self, filename, params, self.db.get_last_params(filename), trigger_file)
@@ -5071,6 +5089,22 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
             self.db.kv_set(f"trust:{filename}", rep.sha256)
             return True
         return False
+
+    def confirm_secrets(self, filename: str, path: Path):
+        """First run of a script (or of a changed script) that asks for vault secrets: let the user approve."""
+        from . import vault as V
+        from .engine import approve_secrets, secrets_approved
+        try:
+            names = V.scan_secret_names(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return
+        if not names or secrets_approved(self.db, path, names):
+            return
+        if ask_confirm(self, "Give this script secrets?",
+                       f"{filename} asks for these secrets from your vault:\n{', '.join(names)}\n\n"
+                       "Only allow this if you trust the script. You'll be asked again if the script changes.",
+                       "Allow"):
+            approve_secrets(self.db, path, names)
 
     def show_guard_report(self, filename: str):
         from . import guard

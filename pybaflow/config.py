@@ -27,7 +27,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 APP_NAME = "PyBaFlow"
-APP_VERSION = "3.3"
+APP_VERSION = "3.4"
 IS_WIN = os.name == "nt"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
 SANDBOX_KEY = "__sandbox__"

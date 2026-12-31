@@ -587,8 +587,13 @@ class ScriptRunner:
 
     # ---- main entry ---------------------------------------------------------
     def execute(self, key: str, script: str, path: Path, kind: str, args=None, env_extra=None,
-                timeout: int = 0, source: str = "manual") -> RunResult | None:
+                timeout: int = 0, source: str = "manual", dry_run: bool = False) -> RunResult | None:
         args = list(args or [])
+        if dry_run:
+            if kind != "python":
+                self._log(key, "Dry run works for Python scripts only.\n", "error")
+                return None
+            return self._dry_run(key, script, path, args, dict(env_extra or {}), timeout)
         with self._lock:
             if key in self.active:
                 return None
@@ -607,7 +612,7 @@ class ScriptRunner:
         watch = _paths_in(args, env_extra)
         from .receipts import file_digest
         input_digests = [file_digest(p) for p in watch if p.is_file()]      # hashed BEFORE the run
-        snap = None if (blocked or key == SANDBOX_KEY) else self._take_snapshot(key, watch)
+        snap = None if (blocked or key == SANDBOX_KEY or source == "dry-run") else self._take_snapshot(key, watch)
         try:
             if blocked:
                 status, code, out, err = "blocked", -1, "", blocked
@@ -629,6 +634,13 @@ class ScriptRunner:
                 self.procs.pop(key, None)
         duration = time.monotonic() - t0
         outputs = detect_outputs(before, out + "\n" + err, started_dt.timestamp())
+        changes = self._after_snapshot(key, snap)
+        if status == "success" and kind == "python":
+            produced = list(outputs) + [p for p in (changes or {}).get("created", []) + (changes or {}).get("changed", [])
+                                        if p not in outputs]
+            if self._run_checks(key, path, produced) is False:
+                status = "warning"
+                out += "\n[checks] one or more output checks failed - see the run log\n"
         res = RunResult(key, script, kind, status, code, duration, out, err,
                         started_dt.isoformat(sep=" ", timespec="seconds"), outputs, args, source)
         run_id = None
@@ -637,11 +649,11 @@ class ScriptRunner:
                 run_id = self.db.add_run(res)
             except Exception as exc:  # noqa: BLE001
                 self._log(key, f"[history] could not save run: {exc}\n", "warning")
-        changes = self._after_snapshot(key, snap)
-        if key != SANDBOX_KEY and status != "blocked":
+        if key != SANDBOX_KEY and status != "blocked" and source != "dry-run":
             self._write_receipt(res, path, run_id, env_extra or {}, input_digests, changes)
         verdict = {"success": "✅ finished OK", "failed": "❌ failed", "stopped": "⏹ stopped by user",
-                   "timeout": "⌛ killed - timeout reached", "blocked": "⛔ blocked by Script Guard"}.get(status, status)
+                   "timeout": "⌛ killed - timeout reached", "blocked": "⛔ blocked by Script Guard",
+                   "warning": "⚠ finished, but output checks failed"}.get(status, status)
         self._log(key, "─" * 60 + f"\n[{datetime.now():%H:%M:%S}] {verdict}  "
                        f"(exit {code}, {fmt_duration(duration)})\n",
                   "success" if status == "success" else "error" if status in ("failed", "timeout") else "warning")
@@ -655,6 +667,90 @@ class ScriptRunner:
         self.emit(("status", key, status))
         self.emit(("finished", key, res))
         return res
+
+    # ---- dry run ------------------------------------------------------------------
+    def _dry_run(self, key, script, path, args, env_extra, timeout):
+        """Run against temporary COPIES of the input files and a temporary output folder, then show
+        what the run would have changed. The real files are not touched (unless the script has
+        hard-coded paths of its own - PyBaFlow warns about that)."""
+        import shutil as _sh
+        from .xldiff import diff_files
+        tmp = Path(tempfile.mkdtemp(prefix="pybaflow-dry-"))
+        out_dir = tmp / "outputs"
+        out_dir.mkdir()
+        mapping = {}
+        for i, p in enumerate(_paths_in(args, env_extra)):
+            dest = tmp / "in" / f"{i}_{p.name}"
+            dest.parent.mkdir(exist_ok=True)
+            try:
+                if p.is_dir():
+                    size = sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+                    if size > 500 * 1024 * 1024:
+                        self._log(key, f"[dry run] {p} is too big to copy ({size // 1048576} MB) - aborting.\n", "error")
+                        _sh.rmtree(tmp, ignore_errors=True)
+                        return None
+                    _sh.copytree(p, dest)
+                else:
+                    _sh.copy2(p, dest)
+            except OSError as exc:
+                self._log(key, f"[dry run] could not copy {p}: {exc}\n", "error")
+                _sh.rmtree(tmp, ignore_errors=True)
+                return None
+            mapping[str(p)] = dest
+
+        def swap(v):
+            if not isinstance(v, str):
+                return v
+            try:
+                rp = str(Path(v).expanduser().resolve())
+            except (OSError, ValueError):
+                return v
+            return str(mapping[rp]) if rp in mapping else v
+        args2 = [swap(a) for a in args]
+        env2 = {k: swap(v) for k, v in env_extra.items()}
+        env2["FP_OUTPUT_DIR"] = str(out_dir)
+        env2["FP_DRY_RUN"] = "1"
+        self._log(key, f"🧪 DRY RUN: {len(mapping)} input(s) copied to a temporary folder; real files stay untouched.\n",
+                  "info")
+        try:
+            code_text = Path(path).read_text(encoding="utf-8", errors="replace")
+            if re.search(r"""['"][A-Za-z]:[\\/]|['"]\\\\[^'"]""", code_text):
+                self._log(key, "⚠ The script contains hard-coded file paths; files written there are NOT protected "
+                               "by the dry run.\n", "warning")
+        except OSError:
+            pass
+        res = self.execute(key, script, path, "python", args2, env2, timeout, source="dry-run")
+        if res is not None:
+            for orig, copy in mapping.items():
+                if Path(copy).is_file() and Path(orig).suffix.lower() in (".xlsx", ".xlsm", ".csv"):
+                    try:
+                        d = diff_files(orig, copy)
+                        text = "would not change" if d.same else d.summary(limit=10).replace("\n", "\n   ")
+                        self._log(key, f"🔍 {Path(orig).name}: {text}\n", "info")
+                    except Exception:  # noqa: BLE001
+                        pass
+            made = [f for f in out_dir.rglob("*") if f.is_file()]
+            if made:
+                self._log(key, "📄 Would create: " + ", ".join(f.name for f in made[:20])
+                          + f"\n   (kept for review in {out_dir})\n", "info")
+        return res
+
+    # ---- output checks ---------------------------------------------------------
+    def _run_checks(self, key, path, files):
+        """None = script has no @check rules; True = all passed; False = something failed."""
+        from .checks import check_outputs
+        try:
+            code = Path(path).read_text(encoding="utf-8", errors="replace")
+            results = check_outputs(code, files)
+        except Exception as exc:  # noqa: BLE001
+            self._log(key, f"[checks] could not run output checks: {exc}\n", "warning")
+            return None
+        if not results:
+            return None
+        ok = all(r.ok for r in results)
+        self._log(key, ("✅ Output checks passed:\n" if ok else "⚠ Output checks FAILED:\n")
+                  + "".join(f"   {r}\n" for r in results), "success" if ok else "warning")
+        return ok
 
     # ---- snapshots, undo, receipts -------------------------------------------
     def _take_snapshot(self, key, watch):

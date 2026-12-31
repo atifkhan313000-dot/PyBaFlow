@@ -184,7 +184,8 @@ def cmd_run(args, extra: list) -> int:
 
     runner = ScriptRunner(emit, db)
     res = runner.execute(path.name, path.name, path, kind, args=build_cli(params, vals),
-                         env_extra=build_param_env(params, vals), timeout=args.timeout, source="cli")
+                         env_extra=build_param_env(params, vals), timeout=args.timeout, source="cli",
+                         dry_run=args.simulate)
     if res is None:
         print("Could not start the run.", file=sys.stderr)
         return 1
@@ -192,6 +193,8 @@ def cmd_run(args, extra: list) -> int:
         print(f"{path.name}: {res.status} (exit {res.exit_code}, {fmt_duration(res.duration)})")
     if res.status == "success":
         return 0
+    if res.status == "warning":          # ran fine, but an @check rule failed
+        return 4
     return res.exit_code if isinstance(res.exit_code, int) and res.exit_code > 0 else 1
 
 
@@ -345,6 +348,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--timeout", type=int, default=0, help="kill the run after N seconds (0 = no limit)")
     r.add_argument("--quiet", action="store_true", help="print only the final result")
     r.add_argument("--trust", action="store_true", help="run even if Script Guard finds high-risk code")
+    r.add_argument("--simulate", action="store_true",
+                   help="dry run: use temporary copies of the input files and show what would change")
     sc = sub.add_parser("scan", help="Script Guard: check a script for risky code without running it")
     sc.add_argument("script")
     cp = sub.add_parser("check-package", help="check package names for look-alike fakes before installing")

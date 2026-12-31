@@ -121,6 +121,7 @@ STATUS_LABELS = {
     "stopped": ("Stopped",     "Halted"),
     "timeout": ("Timed out",   "Timed out"),
     "blocked": ("Blocked",     "Warded off"),
+    "warning": ("Check failed", "Omen detected"),
 }
 
 
@@ -136,6 +137,7 @@ def status_style(status: str):
         "stopped": ("#FBBF24", "#33260B"),
         "timeout": ("#FBBF24", "#33260B"),
         "blocked": ("#F472B6", "#3A1430"),
+        "warning": ("#FBBF24", "#33260B"),
     }
     fg, bg = table.get(status, table["idle"])
     return label, fg, bg
@@ -1054,7 +1056,7 @@ def ask_params(parent, script: str, params: list, saved: dict, trigger_file: str
     err.configure(text_color=COLOR_DANGER_HOVER)
     err.pack(anchor="w", padx=24)
 
-    def submit():
+    def submit(dry=False):
         out = {}
         for p in params:
             v = vars_[p.name].get()
@@ -1074,12 +1076,17 @@ def ask_params(parent, script: str, params: list, saved: dict, trigger_file: str
                 err.configure(text=f"'{p.name}' must be a {p.type}.")
                 return
             out[p.name] = v
+        if dry:
+            out["__dry_run__"] = "1"
         dlg.finish(out)
 
     row = ctk.CTkFrame(dlg, fg_color="transparent")
     row.pack(fill="x", padx=24, pady=(4, 16))
     make_button(row, "Cancel", dlg.close, "ghost", 100).pack(side="right", padx=(8, 0))
     make_button(row, "▶ Run", submit, "success", 120).pack(side="right")
+    if script.lower().endswith(".py"):
+        make_button(row, "🧪 Dry run", lambda: submit(True), "outline", 120).pack(side="right", padx=8)
+        make_label(row, "Dry run = try on copies, see what would change", 10, muted=True).pack(side="left")
     parent.wait_window(dlg)
     return dlg.result
 
@@ -3518,7 +3525,7 @@ class ViewsMixin:
         make_button(head, "🗑 Clear history", self.clear_history, "danger", 130).pack(side="right")
         make_button(head, "🔄", self.refresh_history, "ghost", 40).pack(side="right", padx=8)
         self.hist_status = tk.StringVar(value="Any status")
-        ctk.CTkOptionMenu(head, values=["Any status", "success", "failed", "stopped", "timeout"], variable=self.hist_status,
+        ctk.CTkOptionMenu(head, values=["Any status", "success", "warning", "failed", "stopped", "timeout", "blocked"], variable=self.hist_status,
                           width=130, fg_color=COLOR_SIDEBAR, button_color=COLOR_BORDER,
                           command=lambda _v: self.refresh_history()).pack(side="right")
         self.hist_script = tk.StringVar(value="All scripts")
@@ -3573,6 +3580,8 @@ class ViewsMixin:
         tree.tag_configure("failed", foreground=COLOR_DANGER_HOVER)
         tree.tag_configure("timeout", foreground=COLOR_WARN)
         tree.tag_configure("stopped", foreground=COLOR_WARN)
+        tree.tag_configure("warning", foreground=COLOR_WARN)
+        tree.tag_configure("blocked", foreground=COLOR_DANGER_HOVER)
         tree.tag_configure("off", foreground=COLOR_TEXT_MUTED)
         tree.tag_configure("odd", background=blend(COLOR_BG_MAIN, "#FFFFFF", 0.03))
         return tree
@@ -4873,6 +4882,9 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
                  ("Check environment", lambda: self.select_view("health"))]
         for f in self.list_script_files():
             acts.append((f"Run · {f}", lambda f=f: self.launch(f)))
+            if f.lower().endswith(".py"):
+                acts.append((f"Dry run (preview changes) · {f}", lambda f=f: self.launch(f, dry_run=True)))
+                acts.append((f"Script Guard check · {f}", lambda f=f: self.show_guard_report(f)))
             acts.append((f"Edit · {f}", lambda f=f: self.edit_script(f)))
             acts.append((f"History · {f}", lambda f=f: self.open_history_for(f)))
         for p in self.db.pipelines():
@@ -4954,6 +4966,10 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
             self.toast(f"Litany complete: {name} ({dur})" if themed else f"{name} finished in {dur}", "success")
         elif res.status == "stopped":
             self.toast(f"Halted: {name}", "warning")
+        elif res.status == "warning":
+            self.toast(f"{name} finished, but its output checks failed - see the log", "warning", 5000)
+        elif res.status == "blocked":
+            self.toast(f"{name} was blocked by Script Guard", "error", 5000)
         else:
             self.toast(f"Rite failed: {name} - see the console / history" if themed else f"{name} failed", "error", 5000)
         if res.duration >= int(CFG["notify_after_s"] or 0) > 0:
@@ -4997,7 +5013,8 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
             env["FP_TRIGGER_FILE"] = trigger_file
         return path, kind, build_cli(params, vals), env
 
-    def launch(self, filename: str, *, values=None, trigger_file=None, source="manual", interactive=True):
+    def launch(self, filename: str, *, values=None, trigger_file=None, source="manual", interactive=True,
+               dry_run: bool = False):
         path = workspace_dir() / filename
         if not path.exists():
             self.toast(f"{filename} no longer exists.", "error")
@@ -5013,6 +5030,8 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
             vals = ask_params(self, filename, params, self.db.get_last_params(filename), trigger_file)
             if vals is None:
                 return
+            if vals.pop("__dry_run__", None):
+                dry_run = True
             self.db.set_last_params(filename, vals)
             values = vals
         try:
@@ -5022,6 +5041,14 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
             return
         if source == "manual":
             self._focus_next = filename
+        if dry_run:
+            if kind != "python":
+                self.toast("Dry run works for Python scripts only.", "info")
+                return
+            threading.Thread(target=self.runner.execute, daemon=True, kwargs=dict(
+                key=filename, script=filename, path=path, kind=kind, args=cli, env_extra=env,
+                timeout=int(CFG["run_timeout_s"] or 0), source="dry-run", dry_run=True)).start()
+            return
         self.start_run(filename, filename, path, kind, cli, env, source)
 
     def guard_allows(self, filename: str, path: Path, interactive: bool) -> bool:
@@ -5044,6 +5071,18 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
             self.db.kv_set(f"trust:{filename}", rep.sha256)
             return True
         return False
+
+    def show_guard_report(self, filename: str):
+        from . import guard
+        try:
+            rep = guard.scan_file(workspace_dir() / filename)
+        except OSError as exc:
+            self.toast(str(exc), "error")
+            return
+        self._focus_next = filename
+        self.events.put(("log", filename, f"\n[{datetime.now():%H:%M:%S}] 🛡 {rep.summary()}\n",
+                         {"high": "error", "medium": "warning"}.get(rep.level, "success" if rep.level == "clean" else "info")))
+        self.toast(f"Script Guard: {rep.level}", "error" if rep.level == "high" else "info", 2500)
 
     def start_run(self, key, script, path, kind, cli, env, source):
         timeout = int(CFG["run_timeout_s"] or 0)

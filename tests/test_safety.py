@@ -339,3 +339,28 @@ def test_xldiff_cells_and_rows(tmp_path):
     assert ("Sheet", "B2", 1, 1) not in d.changes                     # 1 == 1.0
     assert d.row_counts["Sheet"] == (3, 4)
     assert xldiff.diff_files(a, a).same
+
+
+def test_dry_run_leaves_real_files_untouched(tmp_path, monkeypatch):
+    import openpyxl
+    monkeypatch.setitem(config.CFG.data, "workspace", str(tmp_path / "ws"))
+    monkeypatch.setitem(config.CFG.data, "python_path", sys.executable)
+    monkeypatch.setattr("pybaflow.engine.RECEIPTS_FILE", tmp_path / "rc.jsonl")
+    (tmp_path / "ws").mkdir()
+    book = tmp_path / "book.xlsx"
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = 1
+    wb.save(book)
+    script = tmp_path / "ws" / "edit.py"
+    script.write_text("import os, openpyxl\np = os.environ['FP_PARAM_BOOK']\nwb = openpyxl.load_workbook(p)\n"
+                      "wb.active['A1'] = 2\nwb.save(p)\n"
+                      "open(os.path.join(os.environ['FP_OUTPUT_DIR'], 'out.txt'), 'w').write('x')\n", encoding="utf-8")
+    logs = []
+    res = ScriptRunner(logs.append, Database(tmp_path / "d.db")).execute(
+        "edit.py", "edit.py", script, "python", env_extra={"FP_PARAM_BOOK": str(book)}, dry_run=True)
+    assert res.status == "success" and res.source == "dry-run"
+    assert openpyxl.load_workbook(book).active["A1"].value == 1           # real file unchanged
+    text = "".join(e[2] for e in logs if e[0] == "log")
+    assert "A1: 1 -> 2" in text and "Would create: out.txt" in text
+    assert not (tmp_path / "ws" / "outputs" / "out.txt").exists()
+    assert not (tmp_path / "rc.jsonl").exists()                           # no receipt for a dry run

@@ -28,6 +28,7 @@ from pathlib import Path
 from .config import *  # noqa: F401,F403
 from .util import *  # noqa: F401,F403
 from .security import *  # noqa: F401,F403
+from .guard import redact
 
 # =============================================================================
 #  DATABASE  (run history, favourites/tags, schedules, pipelines, watchers)
@@ -57,6 +58,11 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
 MAX_STORED_OUTPUT = 200_000
 
 
+def _spec_text(d: dict) -> str:
+    spec = d.get("spec") or ""
+    return spec if isinstance(spec, str) else json.dumps(spec)
+
+
 class Database:
     """Thin thread-safe SQLite wrapper (one short-lived connection per call)."""
 
@@ -66,6 +72,9 @@ class Database:
         with self._lock:
             con = sqlite3.connect(self.path, timeout=15)
             con.executescript(SCHEMA)
+            cols = {r[1] for r in con.execute("PRAGMA table_info(schedules)")}
+            if "spec" not in cols:                       # v3.3: smart working-day rules
+                con.execute("ALTER TABLE schedules ADD COLUMN spec TEXT DEFAULT ''")
             # retention: keep the newest 5000 runs
             con.execute("DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 5000)")
             con.commit()
@@ -100,7 +109,7 @@ class Database:
             "INSERT INTO runs(script,kind,started,duration,exit_code,status,stdout,stderr,args,source,outputs)"
             " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (res.script, res.kind, res.started, res.duration, res.exit_code, res.status,
-             res.stdout[-MAX_STORED_OUTPUT:], res.stderr[-MAX_STORED_OUTPUT:],
+             redact(res.stdout[-MAX_STORED_OUTPUT:]), redact(res.stderr[-MAX_STORED_OUTPUT:]),
              json.dumps(res.args), res.source, json.dumps(res.outputs)))
 
     def get_run(self, run_id: int):
@@ -214,14 +223,15 @@ class Database:
         return self.q("SELECT * FROM schedules ORDER BY id")
 
     def add_schedule(self, d: dict) -> int:
-        return self.x("INSERT INTO schedules(target,kind,at,weekdays,interval_min,enabled,created) VALUES(?,?,?,?,?,1,?)",
+        return self.x("INSERT INTO schedules(target,kind,at,weekdays,interval_min,enabled,created,spec)"
+                      " VALUES(?,?,?,?,?,1,?,?)",
                       (d["target"], d["kind"], d.get("at", "09:00"), d.get("weekdays", ""),
-                       int(d.get("interval_min", 60)), now_iso()))
+                       int(d.get("interval_min", 60)), now_iso(), _spec_text(d)))
 
     def update_schedule(self, sid: int, d: dict) -> None:
-        self.x("UPDATE schedules SET target=?,kind=?,at=?,weekdays=?,interval_min=? WHERE id=?",
+        self.x("UPDATE schedules SET target=?,kind=?,at=?,weekdays=?,interval_min=?,spec=? WHERE id=?",
                (d["target"], d["kind"], d.get("at", "09:00"), d.get("weekdays", ""),
-                int(d.get("interval_min", 60)), sid))
+                int(d.get("interval_min", 60)), _spec_text(d), sid))
 
     def toggle_schedule(self, sid: int, enabled: bool) -> None:
         self.x("UPDATE schedules SET enabled=? WHERE id=?", (1 if enabled else 0, sid))

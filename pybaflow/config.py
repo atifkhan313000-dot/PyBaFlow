@@ -44,6 +44,10 @@ DB_FILE = CONFIG_DIR / "engine.db"
 AUTH_FILE = CONFIG_DIR / "auth.json"
 DRAFT_FILE = CONFIG_DIR / "scratch_draft.json"
 VERSIONS_DIR = CONFIG_DIR / "versions"
+HOLIDAYS_FILE = CONFIG_DIR / "holidays.txt"      # one YYYY-MM-DD per line, used by smart schedules
+RECEIPTS_FILE = CONFIG_DIR / "receipts.jsonl"   # tamper-evident run receipts
+SNAPSHOT_DIR = CONFIG_DIR / "snapshots"         # copies of files taken before each run (for Undo)
+VAULT_FILE = CONFIG_DIR / "vault.json"          # encrypted secrets (# @secret NAME in scripts)
 LEGACY_AUTH_NAME = ".finprime_engine_auth.json"
 LEGACY_WORKSPACE = r"D:\FinPrime's pys"
 
@@ -68,6 +72,10 @@ class Config:
         "python_path": "",
         "glitch": True,
         "glitch_level": "Normal",
+        "weekend": [5, 6],              # Mon=0 ... Sun=6; Sat-Sun by default
+        "snapshot_before_run": True,    # copy the files a run may change, so it can be undone
+        "snapshot_max_mb": 200,
+        "block_risky_scripts": False,   # True = refuse to run scripts with high-risk findings
     }
 
     def __init__(self):

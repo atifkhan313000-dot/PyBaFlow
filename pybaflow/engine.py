@@ -236,17 +236,43 @@ def package_version(dist: str):
 
 def pip_install(packages: list, emit_line) -> int:
     """Blocking pip install that streams output through emit_line(str). Run in a thread."""
-    cmd = [get_python(), "-m", "pip", "install", "--disable-pip-version-check", *packages]
+    from . import guard
+    try:
+        cooldown = 7 if _pip_supports_cooldown() else 0
+        cmd = [get_python(), "-m", "pip", *guard.pip_install_args(packages, cooldown)]
+    except ValueError as exc:
+        emit_line(f"{exc}\n")
+        return 1
+    if not cooldown:
+        emit_line("(tip: pip 26+ lets PyBaFlow skip package releases younger than 7 days, which blocks most "
+                  "hijacked releases. Upgrade with: python -m pip install --upgrade pip)\n")
+    before = guard.startup_hooks()
     emit_line("$ " + " ".join(cmd) + "\n")
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
         for line in proc.stdout:
             emit_line(line)
-        return proc.wait()
+        rc = proc.wait()
     except Exception as exc:  # noqa: BLE001
         emit_line(f"pip failed to start: {exc}\n")
         return 1
+    for path, what in guard.compare_hooks(before, guard.startup_hooks()):
+        emit_line(f"⚠ WARNING: the install {'added' if what == 'new' else 'changed'} a Python start-up hook: {path}\n"
+                  "  Code in it runs every time Python starts. Recent malware hid this way. "
+                  "If you did not expect it, uninstall the package and delete that file.\n")
+    return rc
+
+
+def _pip_supports_cooldown() -> bool:
+    """pip 26.0+ has --uploaded-prior-to."""
+    try:
+        out = subprocess.run([get_python(), "-m", "pip", "--version"], capture_output=True, text=True,
+                             timeout=30, creationflags=NO_WINDOW).stdout
+        major = int(re.search(r"pip (\d+)", out).group(1))
+        return major >= 26
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # ---- lint / format ----------------------------------------------------------
@@ -457,6 +483,26 @@ def _kill_tree(proc: subprocess.Popen) -> None:
             pass
 
 
+def _paths_in(args, env_extra) -> list:
+    """Existing files/folders mentioned in a run's arguments or parameters (these are what Undo protects)."""
+    found = []
+    home = Path.home().resolve()
+    for v in list(args) + list(env_extra.values()):
+        if not isinstance(v, str) or len(v) < 3 or len(v) > 400 or "\n" in v:
+            continue
+        try:
+            p = Path(v).expanduser()
+            if not p.exists():
+                continue
+            p = p.resolve()
+        except (OSError, ValueError):
+            continue
+        if p == home or p.parent == p or p in found:       # never snapshot a whole drive or home folder
+            continue
+        found.append(p)
+    return found
+
+
 class ScriptRunner:
     """Runs scripts/macros on worker threads and streams output as events.
 
@@ -473,6 +519,7 @@ class ScriptRunner:
         self.active: set = set()
         self.procs: dict = {}
         self.flags: dict = {}
+        self._masks: dict = {}
 
     def is_running(self, key: str) -> bool:
         return key in self.active
@@ -500,7 +547,43 @@ class ScriptRunner:
             _kill_tree(proc)
 
     def _log(self, key: str, text: str, tag: str = "info") -> None:
+        masks = self._masks.get(key)
+        if masks:
+            from .vault import mask_values
+            text = mask_values(text, masks)
         self.emit(("log", key, text, tag))
+
+    def _secrets_for(self, key, path, kind) -> dict:
+        """Secrets the script asks for with '# @secret NAME' (only those), from the unlocked vault."""
+        if kind != "python":
+            return {}
+        from . import vault as V
+        try:
+            names = V.scan_secret_names(Path(path).read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return {}
+        if not names:
+            return {}
+        if not V.available():
+            self._log(key, "[vault] this script needs secrets but the 'cryptography' package is not installed.\n",
+                      "warning")
+            return {}
+        try:
+            vlt = V.get_vault(VAULT_FILE)
+        except V.VaultError as exc:
+            self._log(key, f"[vault] {exc}\n", "error")
+            return {}
+        if not vlt.unlocked:
+            self._log(key, "[vault] locked - unlock PyBaFlow to give this script its secrets "
+                           f"({', '.join(names)}).\n", "warning")
+            return {}
+        env, missing = vlt.env_for(names)
+        if env:
+            self._log(key, f"[vault] gave the script: {', '.join(env)} (values hidden)\n", "info")
+        if missing:
+            self._log(key, f"[vault] not in the vault yet: {', '.join(missing)} - add them in Settings ▸ Secrets.\n",
+                      "warning")
+        return env
 
     # ---- main entry ---------------------------------------------------------
     def execute(self, key: str, script: str, path: Path, kind: str, args=None, env_extra=None,
@@ -518,15 +601,29 @@ class ScriptRunner:
         stamp = started_dt.strftime("%H:%M:%S")
         self._log(key, f"\n[{stamp}] ▶ EXECUTING {kind.upper()}: {script}"
                        + (f"  args: {' '.join(args)}" if args else "") + "\n" + "─" * 60 + "\n")
+        blocked = self._guard_check(key, path, kind)
+        env_extra = dict(env_extra or {})
+        secrets = self._secrets_for(key, path, kind) if not blocked else {}
+        watch = _paths_in(args, env_extra)
+        from .receipts import file_digest
+        input_digests = [file_digest(p) for p in watch if p.is_file()]      # hashed BEFORE the run
+        snap = None if (blocked or key == SANDBOX_KEY) else self._take_snapshot(key, watch)
         try:
-            if kind == "vba":
+            if blocked:
+                status, code, out, err = "blocked", -1, "", blocked
+            elif kind == "vba":
                 status, code, out, err = self._run_vba(key, path)
             else:
-                status, code, out, err = self._run_python(key, path, args, env_extra or {}, timeout)
+                self._masks[key] = list(secrets.values())
+                status, code, out, err = self._run_python(key, path, args, {**env_extra, **secrets}, timeout)
+                if secrets:
+                    from .vault import mask_values
+                    out, err = mask_values(out, secrets.values()), mask_values(err, secrets.values())
         except Exception as exc:  # noqa: BLE001
             status, code, out, err = "failed", -1, "", f"{type(exc).__name__}: {exc}\n"
             self._log(key, err, "error")
         finally:
+            self._masks.pop(key, None)
             with self._lock:
                 self.active.discard(key)
                 self.procs.pop(key, None)
@@ -534,25 +631,117 @@ class ScriptRunner:
         outputs = detect_outputs(before, out + "\n" + err, started_dt.timestamp())
         res = RunResult(key, script, kind, status, code, duration, out, err,
                         started_dt.isoformat(sep=" ", timespec="seconds"), outputs, args, source)
+        run_id = None
         if key != SANDBOX_KEY:
             try:
-                self.db.add_run(res)
+                run_id = self.db.add_run(res)
             except Exception as exc:  # noqa: BLE001
                 self._log(key, f"[history] could not save run: {exc}\n", "warning")
+        changes = self._after_snapshot(key, snap)
+        if key != SANDBOX_KEY and status != "blocked":
+            self._write_receipt(res, path, run_id, env_extra or {}, input_digests, changes)
         verdict = {"success": "✅ finished OK", "failed": "❌ failed", "stopped": "⏹ stopped by user",
-                   "timeout": "⌛ killed - timeout reached"}.get(status, status)
+                   "timeout": "⌛ killed - timeout reached", "blocked": "⛔ blocked by Script Guard"}.get(status, status)
         self._log(key, "─" * 60 + f"\n[{datetime.now():%H:%M:%S}] {verdict}  "
                        f"(exit {code}, {fmt_duration(duration)})\n",
                   "success" if status == "success" else "error" if status in ("failed", "timeout") else "warning")
         if outputs:
             self._log(key, "📊 Output files: " + "; ".join(Path(o).name for o in outputs) + "\n", "info")
+        if status in ("failed", "timeout"):
+            from .explain import explain
+            tips = explain(err, out, code, status)
+            if tips:
+                self._log(key, "💡 What went wrong:\n" + "".join(f"   • {t}\n" for t in tips), "warning")
         self.emit(("status", key, status))
         self.emit(("finished", key, res))
         return res
 
+    # ---- snapshots, undo, receipts -------------------------------------------
+    def _take_snapshot(self, key, watch):
+        if not CFG["snapshot_before_run"]:
+            return None
+        from .snapshots import Snapshot, prune
+        try:
+            paths = [str(output_dir())] + [str(p) for p in watch]
+            snap = Snapshot.take(SNAPSHOT_DIR, key, paths, int(CFG["snapshot_max_mb"] or 200) * 1024 * 1024)
+            if snap.manifest["skipped"]:
+                self._log(key, f"[undo] {len(snap.manifest['skipped'])} big file(s) were not backed up "
+                               f"(over the {CFG['snapshot_max_mb']} MB limit) - Undo won't cover them.\n", "warning")
+            try:
+                prune(SNAPSHOT_DIR)
+            except Exception:  # noqa: BLE001
+                pass
+            return snap
+        except Exception as exc:  # noqa: BLE001
+            self._log(key, f"[undo] could not take a snapshot: {exc}\n", "warning")
+            return None
+
+    def _after_snapshot(self, key, snap):
+        if snap is None:
+            return None
+        import shutil as _sh
+        try:
+            changes = snap.record_changes()
+        except Exception as exc:  # noqa: BLE001
+            self._log(key, f"[undo] could not compare files: {exc}\n", "warning")
+            return None
+        if not snap.has_changes:
+            _sh.rmtree(snap.folder, ignore_errors=True)
+            return changes
+        self._log(key, f"↩ Files touched: {snap.summary()}. Undo is available in Run History "
+                       f"(or: pybaflow undo {key}).\n", "info")
+        from .xldiff import diff_files
+        shown = 0
+        for p in changes["changed"]:
+            if Path(p).suffix.lower() not in (".xlsx", ".xlsm", ".csv") or shown >= 3:
+                continue
+            try:
+                d = diff_files(snap.original_copy(p), p, Path(p).suffix)
+                text = "saved again with the same content" if d.same else d.summary(limit=8).replace("\n", "\n   ")
+                self._log(key, f"🔍 {Path(p).name}: {text}\n", "info")
+                shown += 1
+            except Exception:  # noqa: BLE001
+                continue
+        return changes
+
+    def _write_receipt(self, res, path, run_id, env_extra, inputs, changes):
+        from . import receipts
+        outs = list(res.outputs)
+        if changes:
+            outs += [p for p in changes["created"] + changes["changed"] if p not in outs]
+        params = {k[len("FP_PARAM_"):].lower(): v for k, v in env_extra.items() if k.startswith("FP_PARAM_")}
+        try:
+            receipts.append(RECEIPTS_FILE, script_path=path, script=res.script, status=res.status,
+                            exit_code=res.exit_code, args=res.args, params=params, inputs=inputs,
+                            outputs=outs[:200], run_id=run_id, source=res.source, started=res.started)
+        except Exception as exc:  # noqa: BLE001
+            self._log(res.key, f"[receipt] could not write the run receipt: {exc}\n", "warning")
+
+    # ---- Script Guard ---------------------------------------------------------
+    def _guard_check(self, key, path, kind):
+        """Scan before running. Returns an error message if the run must be blocked, else ''."""
+        from . import guard
+        try:
+            rep = guard.scan_file(path)
+        except Exception as exc:  # noqa: BLE001
+            self._log(key, f"[guard] could not scan: {exc}\n", "warning")
+            return ""
+        self.last_scan = rep
+        if not rep.findings:
+            return ""
+        tag = {"high": "error", "medium": "warning"}.get(rep.level, "info")
+        self._log(key, rep.summary() + "\n", tag)
+        if rep.level == "high" and CFG["block_risky_scripts"]:
+            msg = ("⛔ Blocked by Script Guard: high-risk patterns found. Read the findings above. "
+                   "If you trust this script, turn off 'Block risky scripts' in Settings.\n")
+            self._log(key, msg, "error")
+            return msg
+        return ""
+
     # ---- python -------------------------------------------------------------
     def _run_python(self, key, path, args, env_extra, timeout):
-        env = os.environ.copy()
+        from . import guard
+        env = guard.safe_env(os.environ.copy())      # no PYTHONPATH/PYTHONSTARTUP code injection
         env.update({"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1",
                     "FP_WORKSPACE": str(workspace_dir()), "FP_OUTPUT_DIR": str(output_dir())})
         env.update(env_extra)
@@ -654,9 +843,25 @@ def _weekday_set(s: dict) -> set:
     return {int(x) for x in (s.get("weekdays") or "").split(",") if x.strip().isdigit()}
 
 
+def _rule_context(s: dict):
+    """Spec, weekend and holidays for a 'rule' schedule (smart working-day rules)."""
+    from . import smartcal
+    spec = s.get("spec")
+    if isinstance(spec, str):
+        spec = json.loads(spec or "{}")
+    weekend = CFG["weekend"] if isinstance(CFG["weekend"], list) else smartcal.DEFAULT_WEEKEND
+    return smartcal, spec, weekend, smartcal.load_holidays(HOLIDAYS_FILE)
+
+
 def is_due(s: dict, now: datetime) -> bool:
     if not s.get("enabled"):
         return False
+    if s.get("kind") == "rule":
+        try:
+            cal, spec, weekend, hol = _rule_context(s)
+            return cal.is_due(spec, now, weekend, hol, parse_iso(s.get("last_fire")), parse_iso(s.get("created")))
+        except Exception:  # noqa: BLE001
+            return False
     last, created = parse_iso(s.get("last_fire")), parse_iso(s.get("created"))
     if s["kind"] == "interval":
         base = last or created or now
@@ -676,6 +881,12 @@ def next_run(s: dict, now: datetime | None = None):
     now = now or datetime.now()
     if not s.get("enabled"):
         return None
+    if s.get("kind") == "rule":
+        try:
+            cal, spec, weekend, hol = _rule_context(s)
+            return cal.next_run(spec, now, weekend, hol, parse_iso(s.get("last_fire")))
+        except Exception:  # noqa: BLE001
+            return None
     last, created = parse_iso(s.get("last_fire")), parse_iso(s.get("created"))
     if s["kind"] == "interval":
         base = last or created or now
@@ -693,6 +904,12 @@ def next_run(s: dict, now: datetime | None = None):
 
 
 def describe_schedule(s: dict) -> str:
+    if s.get("kind") == "rule":
+        try:
+            cal, spec, _w, _h = _rule_context(s)
+            return cal.describe(spec)
+        except Exception:  # noqa: BLE001
+            return "smart rule (unreadable)"
     if s["kind"] == "interval":
         return f"every {s.get('interval_min')} min"
     at = s.get("at") or "09:00"

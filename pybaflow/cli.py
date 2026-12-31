@@ -9,6 +9,16 @@ Examples
     python -m pybaflow history -n 10
     python -m pybaflow --version
 
+Safety and audit tools (all offline):
+    python -m pybaflow scan <script>            # Script Guard check without running
+    python -m pybaflow check-package <name>     # look-alike / fake package check before pip install
+    python -m pybaflow hooks                    # Python start-up hooks (.pth) that run code
+    python -m pybaflow receipts [--verify] [--file F]
+    python -m pybaflow undo <script> [--dry-run]
+    python -m pybaflow diff old.xlsx new.xlsx
+    python -m pybaflow explain <run id>
+    python -m pybaflow when "last working day of the month at 18:00"
+
 Script parameters (argparse arguments or '# @param' header lines) are passed as
 --name value. Dashes and underscores are interchangeable (--report-month and
 --report_month both work). A flag with no value counts as true.
@@ -20,7 +30,8 @@ import argparse
 import sys
 from pathlib import Path
 
-from .config import APP_NAME, APP_VERSION, DB_FILE, IS_WIN, workspace_dir
+from .config import (APP_NAME, APP_VERSION, CFG, DB_FILE, HOLIDAYS_FILE, IS_WIN, RECEIPTS_FILE, SNAPSHOT_DIR,
+                     workspace_dir)
 from .database import Database
 from .engine import ScriptRunner, build_cli, build_param_env, parse_params
 from .util import fmt_duration
@@ -153,12 +164,23 @@ def cmd_run(args, extra: list) -> int:
         return 2
     vals = {p.name: p.default for p in params}
     vals.update(values)
+    if not args.trust:
+        from . import guard
+        rep = guard.scan_file(path)
+        if rep.level == "high":
+            print(rep.summary(), file=sys.stderr)
+            print("Not run: Script Guard found high-risk code. If you wrote this script or fully trust it, "
+                  "run again with --trust.", file=sys.stderr)
+            return 3
     db = Database(DB_FILE)
 
     def emit(event):
         if event[0] == "log" and not args.quiet:
-            sys.stdout.write(event[2])
-            sys.stdout.flush()
+            try:
+                sys.stdout.write(event[2])
+                sys.stdout.flush()
+            except (BrokenPipeError, OSError):      # output piped into `head` etc.
+                pass
 
     runner = ScriptRunner(emit, db)
     res = runner.execute(path.name, path.name, path, kind, args=build_cli(params, vals),
@@ -185,6 +207,129 @@ def cmd_history(args) -> int:
     return 0
 
 
+def cmd_scan(args) -> int:
+    from . import guard
+    path = resolve_script(args.script)
+    if not path:
+        print(f"Script not found: {args.script}", file=sys.stderr)
+        return 2
+    rep = guard.scan_file(path)
+    print(f"{path.name}  (sha256 {rep.sha256[:16]}...)")
+    print(rep.summary())
+    return {"clean": 0, "low": 0, "medium": 1, "high": 3}[rep.level]
+
+
+def cmd_check_package(args) -> int:
+    from . import guard
+    worst = 0
+    for name in args.names:
+        verdict, msg = guard.check_package_name(name)
+        print(f"{verdict.upper():9} {msg}")
+        worst = max(worst, {"ok": 0, "unknown": 1, "lookalike": 3, "invalid": 3}[verdict])
+    return worst
+
+
+def cmd_hooks(_args) -> int:
+    from . import guard
+    hooks = guard.startup_hooks()
+    if not hooks:
+        print("No Python start-up hooks that run code were found.")
+        return 0
+    print("These files run code every time Python starts (normal for some tools, e.g. editable installs;")
+    print("unexpected ones can be malware - recent attacks hid in *.pth files):")
+    for path, digest in hooks:
+        print(f"  {path}  sha256 {digest[:16]}...")
+    return 0
+
+
+def cmd_receipts(args) -> int:
+    from . import receipts
+    if args.verify:
+        ok, msg, _n = receipts.verify(RECEIPTS_FILE)
+        print(("OK: " if ok else "TAMPERED: ") + msg)
+        return 0 if ok else 3
+    if args.file:
+        hits = receipts.find_by_file(RECEIPTS_FILE, args.file)
+        if not hits:
+            print("No run receipts mention this file (by content or path).")
+            return 1
+        for role, r in hits:
+            print(f"  #{r['seq']} {r['time']}  {role} of {r['script']} ({r['status']}), "
+                  f"script sha256 {str(r.get('script_sha256'))[:12]}...")
+        return 0
+    recs = receipts.read(RECEIPTS_FILE, args.n)
+    if not recs:
+        print("No receipts yet.")
+        return 0
+    for r in recs:
+        print(f"  #{r.get('seq')} {r.get('time')}  {r.get('status', '?'):8} {r.get('script')}  "
+              f"in:{len(r.get('inputs', []))} out:{len(r.get('outputs', []))}")
+    return 0
+
+
+def cmd_undo(args) -> int:
+    from .snapshots import find_for_run, list_snapshots
+    name = args.script
+    p = resolve_script(name)
+    key = p.name if p else name
+    snap = find_for_run(SNAPSHOT_DIR, key)
+    if snap is None:
+        avail = sorted({s.manifest.get("key") for s in list_snapshots(SNAPSHOT_DIR)})
+        print(f"No undo snapshot for {key}." + (f" Available: {', '.join(avail)}" if avail else ""), file=sys.stderr)
+        return 2
+    if snap.manifest.get("undone"):
+        print(f"The last run of {key} was already undone at {snap.manifest['undone']}.")
+        return 1
+    print(f"Last run of {key} ({snap.manifest['created']}): {snap.summary()}")
+    actions = snap.undo(dry_run=args.dry_run)
+    for what, path in actions:
+        print(f"  {'would ' if args.dry_run else ''}{what}: {path}")
+    if not args.dry_run:
+        print("Done. Files the run created were moved to the snapshot folder, not deleted:")
+        print(f"  {snap.folder / 'removed_by_undo'}")
+    return 0
+
+
+def cmd_diff(args) -> int:
+    from .xldiff import diff_files
+    try:
+        d = diff_files(args.old, args.new)
+    except (OSError, ValueError) as exc:
+        print(f"Can't compare: {exc}", file=sys.stderr)
+        return 2
+    print(d.summary(limit=args.n))
+    return 0 if d.same else 1
+
+
+def cmd_explain(args) -> int:
+    from .explain import explain
+    db = Database(DB_FILE)
+    run = db.get_run(args.run_id)
+    if not run:
+        print(f"No run #{args.run_id}.", file=sys.stderr)
+        return 2
+    tips = explain(run.get("stderr") or "", run.get("stdout") or "", run.get("exit_code"), run.get("status"))
+    print(f"Run #{run['id']} {run['script']} - {run['status']}")
+    for t in tips or ["Nothing recognised in the error output."]:
+        print(f"  • {t}")
+    return 0
+
+
+def cmd_when(args) -> int:
+    from datetime import datetime
+    from . import smartcal
+    try:
+        spec = smartcal.parse_rule(" ".join(args.rule))
+    except smartcal.RuleError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    weekend = CFG["weekend"] if isinstance(CFG["weekend"], list) else smartcal.DEFAULT_WEEKEND
+    print(f"Understood: {smartcal.describe(spec)}")
+    for d in smartcal.occurrences(spec, datetime.now(), args.n, weekend, smartcal.load_holidays(HOLIDAYS_FILE)):
+        print("  " + d.strftime("%a %d %b %Y  %H:%M"))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="pybaflow", description=f"{APP_NAME}: run your Python and VBA automations.",
                                  allow_abbrev=False)
@@ -199,6 +344,28 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("script", help="file name, name without extension, or a path")
     r.add_argument("--timeout", type=int, default=0, help="kill the run after N seconds (0 = no limit)")
     r.add_argument("--quiet", action="store_true", help="print only the final result")
+    r.add_argument("--trust", action="store_true", help="run even if Script Guard finds high-risk code")
+    sc = sub.add_parser("scan", help="Script Guard: check a script for risky code without running it")
+    sc.add_argument("script")
+    cp = sub.add_parser("check-package", help="check package names for look-alike fakes before installing")
+    cp.add_argument("names", nargs="+")
+    sub.add_parser("hooks", help="list Python start-up hooks (.pth files) that run code")
+    rc = sub.add_parser("receipts", help="tamper-evident run receipts")
+    rc.add_argument("--verify", action="store_true", help="check the chain has not been edited")
+    rc.add_argument("--file", help="which runs used or produced this file?")
+    rc.add_argument("-n", type=int, default=20)
+    u = sub.add_parser("undo", help="undo the file changes made by a script's last run")
+    u.add_argument("script")
+    u.add_argument("--dry-run", action="store_true", help="only show what would be restored")
+    d = sub.add_parser("diff", help="compare two Excel/CSV files cell by cell")
+    d.add_argument("old")
+    d.add_argument("new")
+    d.add_argument("-n", type=int, default=60, help="how many changed cells to list")
+    e = sub.add_parser("explain", help="explain a failed run in plain English")
+    e.add_argument("run_id", type=int)
+    w = sub.add_parser("when", help="test a plain-English schedule and show the next run times")
+    w.add_argument("rule", nargs="+")
+    w.add_argument("-n", type=int, default=5)
     h = sub.add_parser("history", help="show recent runs")
     h.add_argument("-n", type=int, default=20, help="how many runs to show")
     h.add_argument("--script", default=None, help="only this script")
@@ -222,4 +389,6 @@ def main(argv: list | None = None) -> int:
         from .ui import main as gui_main
         gui_main()
         return 0
-    return {"list": cmd_list, "params": cmd_params, "history": cmd_history}[args.cmd](args)
+    return {"list": cmd_list, "params": cmd_params, "history": cmd_history, "scan": cmd_scan,
+            "check-package": cmd_check_package, "hooks": cmd_hooks, "receipts": cmd_receipts, "undo": cmd_undo,
+            "diff": cmd_diff, "explain": cmd_explain, "when": cmd_when}[args.cmd](args)

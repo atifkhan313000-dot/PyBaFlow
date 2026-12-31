@@ -120,6 +120,7 @@ STATUS_LABELS = {
     "failed":  ("Failed",      "Rite failed"),
     "stopped": ("Stopped",     "Halted"),
     "timeout": ("Timed out",   "Timed out"),
+    "blocked": ("Blocked",     "Warded off"),
 }
 
 
@@ -134,6 +135,7 @@ def status_style(status: str):
         "failed":  ("#FB7185", "#3A1420"),
         "stopped": ("#FBBF24", "#33260B"),
         "timeout": ("#FBBF24", "#33260B"),
+        "blocked": ("#F472B6", "#3A1430"),
     }
     fg, bg = table.get(status, table["idle"])
     return label, fg, bg
@@ -911,13 +913,46 @@ class Modal(ctk.CTkToplevel):
 
 
 def ask_confirm(parent, title, message, yes_text="Confirm", danger=False) -> bool:
-    dlg = Modal(parent, title, 460, 210)
+    extra = max(0, message.count("\n") + len(message) // 60 - 3)
+    dlg = Modal(parent, title, 460, min(560, 210 + 18 * extra))
     make_label(dlg, title, 16, True).pack(anchor="w", padx=24, pady=(20, 6))
     make_label(dlg, message, 12, muted=True, wraplength=410, justify="left").pack(anchor="w", padx=24)
     row = ctk.CTkFrame(dlg, fg_color="transparent")
     row.pack(side="bottom", fill="x", padx=24, pady=18)
     make_button(row, "Cancel", dlg.close, "ghost", 100).pack(side="right", padx=(8, 0))
     make_button(row, yes_text, lambda: dlg.finish(True), "danger" if danger else "primary", 120).pack(side="right")
+    parent.wait_window(dlg)
+    return bool(dlg.result)
+
+
+def ask_guard(parent, script: str, report) -> bool:
+    """Script Guard found high-risk code: show the findings, require typing RUN to continue."""
+    dlg = Modal(parent, "Script Guard", 600, 470)
+    make_label(dlg, f"⚠ {script} looks risky", 16, True).pack(anchor="w", padx=24, pady=(18, 4))
+    make_label(dlg, "Script Guard found code that is often used by malware. Only run it if you wrote it "
+                    "or fully trust where it came from.", 12, muted=True, wraplength=550, justify="left"
+               ).pack(anchor="w", padx=24)
+    lines = [str(f) for f in sorted(report.findings, key=lambda f: ({"high": 0, "medium": 1}.get(f.level, 2), f.line))]
+    shown = "\n".join("• " + ln for ln in lines[:8]) + (f"\n... and {len(lines) - 8} more" if len(lines) > 8 else "")
+    make_label(dlg, shown, 11, wraplength=550, justify="left").pack(anchor="w", padx=24, pady=(10, 8))
+    make_label(dlg, "Type RUN to run it anyway (you won't be asked again until the script changes):", 11,
+               muted=True).pack(anchor="w", padx=24)
+    entry = make_entry(dlg, width=160)
+    entry.pack(anchor="w", padx=24, pady=(4, 0))
+    err = make_label(dlg, "", 11)
+    err.configure(text_color=COLOR_DANGER_HOVER)
+    err.pack(anchor="w", padx=24)
+
+    def go():
+        if entry.get().strip().upper() == "RUN":
+            dlg.finish(True)
+        else:
+            err.configure(text="Type RUN in capital letters, or press Cancel.")
+    entry.bind("<Return>", lambda e: go())
+    row = ctk.CTkFrame(dlg, fg_color="transparent")
+    row.pack(side="bottom", fill="x", padx=24, pady=16)
+    make_button(row, "Cancel", dlg.close, "ghost", 100).pack(side="right", padx=(8, 0))
+    make_button(row, "Run anyway", go, "danger", 130).pack(side="right")
     parent.wait_window(dlg)
     return bool(dlg.result)
 
@@ -1057,7 +1092,7 @@ def ask_schedule(parent, targets: list, existing: dict | None = None):
     """targets: [(label, 'script:x.py' | 'pipe:Name'), ...]"""
     if not targets:
         return None
-    dlg = Modal(parent, "Schedule", 560, 470)
+    dlg = Modal(parent, "Schedule", 600, 620)
     make_label(dlg, "⏱ Schedule a run", 16, True).pack(anchor="w", padx=24, pady=(18, 10))
     labels = [t[0] for t in targets]
     lookup = dict(targets)
@@ -1067,7 +1102,7 @@ def ask_schedule(parent, targets: list, existing: dict | None = None):
     make_label(dlg, "What to run", 12, True).pack(anchor="w", padx=24)
     ctk.CTkOptionMenu(dlg, values=labels, variable=target_var, width=380, fg_color=COLOR_BG_MAIN,
                       button_color=COLOR_BORDER).pack(anchor="w", padx=24, pady=(4, 12))
-    kind_map = {"Daily": "daily", "Weekly": "weekly", "Every N minutes": "interval"}
+    kind_map = {"Daily": "daily", "Weekly": "weekly", "Every N minutes": "interval", "Smart rule": "rule"}
     inv = {v: k for k, v in kind_map.items()}
     kind_var = tk.StringVar(value=inv.get(cur.get("kind", "daily"), "Daily"))
     make_label(dlg, "Repeat", 12, True).pack(anchor="w", padx=24)
@@ -1093,14 +1128,55 @@ def ask_schedule(parent, targets: list, existing: dict | None = None):
         v = tk.BooleanVar(value=i in picked)
         ctk.CTkCheckBox(days_row, text=name, variable=v, width=60, checkbox_width=18, checkbox_height=18).pack(side="left")
         day_vars.append(v)
+    # ---- smart rule: plain English, working days, holidays ----------------
+    from . import smartcal
+    make_label(dlg, "Smart rule (type it in plain English)", 12, True).pack(anchor="w", padx=24, pady=(12, 0))
+    rule_e = make_entry(dlg, width=520)
+    rule_e.pack(anchor="w", padx=24, pady=(4, 2))
+    cur_spec = cur.get("spec")
+    if cur_spec:
+        try:
+            rule_e.insert(0, smartcal.describe(json.loads(cur_spec) if isinstance(cur_spec, str) else cur_spec))
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        rule_e.insert(0, "last working day of the month at 18:00")
+    preview = make_label(dlg, "", 11, muted=True)
+    preview.pack(anchor="w", padx=24)
+
+    def weekend_list():
+        w = CFG["weekend"]
+        return w if isinstance(w, list) else smartcal.DEFAULT_WEEKEND
+
+    def update_preview(_e=None):
+        try:
+            spec = smartcal.parse_rule(rule_e.get())
+            nxt = smartcal.occurrences(spec, datetime.now(), 3, weekend_list(),
+                                       smartcal.load_holidays(HOLIDAYS_FILE))
+            preview.configure(text="Next: " + "  ·  ".join(d.strftime("%a %d %b %H:%M") for d in nxt))
+        except smartcal.RuleError as exc:
+            preview.configure(text=str(exc)[:110])
+    rule_e.bind("<KeyRelease>", update_preview)
+    update_preview()
+    make_label(dlg, "Weekend days come from Settings; public holidays from holidays.txt in the data folder.",
+               11, muted=True).pack(anchor="w", padx=24)
     make_label(dlg, "Runs only while PyBaFlow is open (it can live in the system tray).", 11, muted=True
-               ).pack(anchor="w", padx=24, pady=(12, 0))
+               ).pack(anchor="w", padx=24, pady=(8, 0))
     err = make_label(dlg, "", 11)
     err.configure(text_color=COLOR_DANGER_HOVER)
     err.pack(anchor="w", padx=24)
 
     def save():
         kind = kind_map[kind_var.get()]
+        if kind == "rule":
+            try:
+                spec = smartcal.parse_rule(rule_e.get())
+            except smartcal.RuleError as exc:
+                err.configure(text=str(exc)[:110])
+                return
+            dlg.finish({"target": lookup[target_var.get()], "kind": "rule", "at": spec.get("at", "09:00"),
+                        "weekdays": "", "interval_min": spec.get("minutes", 60), "spec": json.dumps(spec)})
+            return
         at = time_e.get().strip()
         if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", at):
             err.configure(text="Time must look like 09:30")
@@ -1915,12 +1991,55 @@ class MatrixRainCanvas(tk.Canvas):
 # =============================================================================
 #  LOGIN / LOCK OVERLAY  (throttled attempts, first-launch confirm field)
 # =============================================================================
+_LOCK_FILE = CONFIG_DIR / "lock_state.json"
+
+
+def _load_lock_state():
+    """(failed attempts, monotonic time until unlocked) - survives restarts so the back-off can't be skipped."""
+    try:
+        d = json.loads(_LOCK_FILE.read_text(encoding="utf-8"))
+        wait = max(0.0, float(d.get("until_wall", 0)) - time.time())
+        return int(d.get("fails", 0)), time.monotonic() + min(wait, 300)
+    except Exception:  # noqa: BLE001
+        return 0, 0.0
+
+
+def _save_lock_state(fails: int, wait_s: float):
+    try:
+        _LOCK_FILE.write_text(json.dumps({"fails": fails, "until_wall": time.time() + wait_s}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def open_vault(password: str) -> None:
+    """Unlock (or create on first login) the secrets vault with the master password."""
+    from . import vault as V
+    if not V.available():
+        return
+    try:
+        vlt = V.get_vault(VAULT_FILE)
+        if not vlt.exists:
+            vlt.create(password)
+        elif not vlt.unlock(password):
+            print("[vault] could not unlock with the master password")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[vault] {exc}")
+
+
+def close_vault() -> None:
+    from . import vault as V
+    try:
+        if V.available():
+            V.get_vault(VAULT_FILE).lock()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 class LoginOverlay(ctk.CTkFrame):
     def __init__(self, parent, on_success):
         super().__init__(parent, fg_color=COLOR_BG_MAIN, corner_radius=0)
         self.on_success = on_success
-        self.fails = 0
-        self.locked_until = 0.0
+        self.fails, self.locked_until = _load_lock_state()
         self.first_launch = load_auth() is None
         self.rain = None
         self._cursor_on = True
@@ -1980,6 +2099,8 @@ class LoginOverlay(ctk.CTkFrame):
         self.status.pack(anchor="w", pady=4)
         self.btn.pack(fill="x", pady=(10, 0))
         make_label(right, f"v{APP_VERSION}  ·  press Enter to unlock", 10, muted=True).pack(side="bottom", anchor="w")
+        if self.locked_until > time.monotonic():          # still in a back-off from before a restart
+            self.after(400, self._tick_lock)
         self.after(300, self._focus_entry)
         self.after(500, self._blink)
 
@@ -2051,14 +2172,18 @@ class LoginOverlay(ctk.CTkFrame):
                 self.status.configure(text="Passwords do not match.")
                 return
             save_auth(pw)
+            open_vault(pw)
             self.stop()
             self.on_success()
             return
         if check_password(pw):
+            _save_lock_state(0, 0)
+            open_vault(pw)
             self.stop()
             self.on_success()
             return
         self.fails += 1
+        _save_lock_state(self.fails, min(300, 5 * 2 ** (self.fails - 3)) if self.fails >= 3 else 0)
         self.entry.delete(0, "end")
         if self.fails >= 3:
             self.locked_until = time.monotonic() + min(300, 5 * 2 ** (self.fails - 3))
@@ -3415,6 +3540,7 @@ class ViewsMixin:
         make_button(bar, "📋 Copy log", self.copy_run_log, "ghost", 100).pack(side="right")
         make_button(bar, "📊 Preview output", self.preview_run_outputs, "ghost", 140).pack(side="right", padx=8)
         make_button(bar, "▶ Re-run", self.rerun_selected, "success", 100).pack(side="right")
+        make_button(bar, "↩ Undo run", self.undo_selected_run, "ghost", 110).pack(side="right", padx=8)
         self.hist_detail = make_console_box(bottom)
         self.hist_detail.pack(fill="both", expand=True)
         paned.add(top, minsize=140, stretch="always")
@@ -3497,7 +3623,54 @@ class ViewsMixin:
         outs = json.loads(run["outputs"] or "[]")
         if outs:
             console_write(box, "\n── output files ──\n" + "\n".join(outs) + "\n", "info")
+        if run["status"] in ("failed", "timeout"):
+            from .explain import explain
+            tips = explain(run["stderr"] or "", run["stdout"] or "", run["exit_code"], run["status"])
+            if tips:
+                console_write(box, "\n💡 What went wrong:\n" + "".join(f"   • {t}\n" for t in tips), "warning")
+        snap = self._snapshot_for(run)
+        if snap is not None:
+            state = f"undone at {snap.manifest['undone']}" if snap.manifest.get("undone") else "press ↩ Undo run to reverse"
+            console_write(box, f"\n↩ Files touched by this run: {snap.summary()} ({state})\n", "info")
         tk_text(box).see("1.0")
+
+    def _snapshot_for(self, run):
+        from .snapshots import find_for_run
+        try:
+            return find_for_run(SNAPSHOT_DIR, run["script"], run["started"])
+        except Exception:  # noqa: BLE001
+            return None
+
+    def undo_selected_run(self):
+        run = self.selected_run
+        if not run:
+            self.toast("Pick a run first.", "info", 1600)
+            return
+        snap = self._snapshot_for(run)
+        if snap is None or not snap.has_changes:
+            self.toast("No undo snapshot for this run (it changed no files, Undo was off, or it was cleaned up).",
+                       "info", 4000)
+            return
+        if snap.manifest.get("undone"):
+            self.toast(f"This run was already undone at {snap.manifest['undone']}.", "info", 3000)
+            return
+        if self.runner.is_running(run["script"]):
+            self.toast("Wait for the script to finish first.", "info", 2500)
+            return
+        plan = snap.undo(dry_run=True)
+        listing = "\n".join(f"{'restore' if a == 'restore' else 'remove'}: {Path(p).name}" for a, p in plan[:10])
+        more = f"\n... and {len(plan) - 10} more" if len(plan) > 10 else ""
+        if not ask_confirm(self, "Undo this run?",
+                           f"{snap.summary()}.\n{listing}{more}\n\nFiles the run created are moved into the "
+                           "snapshot folder, not deleted. Close these files in Excel first.", "Undo run"):
+            return
+        try:
+            snap.undo()
+        except Exception as exc:  # noqa: BLE001
+            self.toast(f"Undo failed: {exc}", "error", 6000)
+            return
+        self.toast(f"Undone: {snap.summary()}", "success", 3500)
+        self.on_history_select()
 
     def open_history_run(self, run_id: int):
         self.hist_script.set("All scripts")
@@ -3784,6 +3957,32 @@ class ViewsMixin:
         run_bg(self, lambda: check_modules(imports), done)
 
     def install_packages(self, pkgs: list, box, after=None):
+        from . import guard
+        checked = []
+        for name in pkgs:
+            verdict, msg = guard.check_package_name(name)
+            if verdict == "invalid":
+                console_write(box, f"⛔ {msg}\n", "error")
+                continue
+            if verdict == "lookalike":
+                console_write(box, f"⚠ {msg}\n", "warning")
+                if not ask_confirm(self, "Possible fake package", msg + "\n\nInstall it anyway?", "Install anyway", True):
+                    continue
+            elif verdict == "unknown":
+                if not ask_confirm(self, "Unfamiliar package", msg + "\n\nInstall it?", "Install", False):
+                    continue
+            checked.append(name)
+        if not checked:
+            console_write(box, "Nothing installed.\n", "dim")
+            for btn in ("btn_install_missing", "btn_install_all"):
+                w = getattr(self, btn, None)
+                if w is not None:
+                    try:
+                        w.configure(state="normal")
+                    except tk.TclError:
+                        pass
+            return
+        pkgs = checked
         console_write(box, f"\nInstalling: {', '.join(pkgs)}\n", "info")
 
         def emit(line):
@@ -3944,6 +4143,45 @@ class ViewsMixin:
         self.pw_new2.pack(side="left")
         make_button(r, "Change", self.change_password, "primary", 90).pack(side="left", padx=8)
 
+        # safety & audit
+        b = section("🛡 Safety & audit", "Script Guard checks every script before it runs and warns about code that steals "
+                    "passwords, downloads programs or hides itself. It warns; it cannot make a malicious script safe, "
+                    "so only run scripts you trust.")
+        for key, text in (("snapshot_before_run", "Back up the files a run may change, so any run can be undone"),
+                          ("block_risky_scripts", "Never run scripts with high-risk findings (stricter than asking)")):
+            var = tk.BooleanVar(value=bool(CFG[key]))
+            ctk.CTkSwitch(b, text=text, variable=var, command=lambda k=key, vv=var: self.set_cfg(k, vv.get())
+                          ).pack(anchor="w", pady=4)
+        r = row(b)
+        make_label(r, "Weekend (for smart schedules)", 12, True).pack(side="left", padx=(0, 12))
+        from . import smartcal
+        profiles = list(smartcal.WEEKEND_PROFILES)
+        cur_w = next((k for k, v in smartcal.WEEKEND_PROFILES.items() if v == CFG["weekend"]), profiles[0])
+        wmenu = ctk.CTkOptionMenu(r, values=profiles, width=300, fg_color=COLOR_BG_MAIN, button_color=COLOR_BORDER,
+                                  command=lambda name: self.set_cfg("weekend", smartcal.WEEKEND_PROFILES[name]))
+        wmenu.set(cur_w)
+        wmenu.pack(side="left")
+        make_button(r, "📅 Edit public holidays", self.edit_holidays, "ghost", 190).pack(side="left", padx=12)
+        r = row(b)
+        make_button(r, "🧾 Verify run receipts", self.verify_receipts, "ghost", 180).pack(side="left")
+        make_button(r, "🔎 Check Python start-up hooks", self.check_startup_hooks, "ghost", 230).pack(side="left", padx=8)
+        make_button(r, "📂 Undo snapshots", lambda: open_path(SNAPSHOT_DIR), "ghost", 150).pack(side="left")
+
+        # secrets vault
+        b = section("🔑 Secrets vault", "Store API keys and passwords here instead of inside scripts. They are encrypted "
+                    "with your master password (Argon2id + AES-256-GCM). A script gets a secret only if it asks for it "
+                    "with a line like  # @secret SMTP_PASSWORD  and receives it as an environment variable; values are "
+                    "hidden in logs and history.")
+        r = row(b)
+        self.sec_name = make_entry(r, "NAME, e.g. SMTP_PASSWORD", width=240)
+        self.sec_name.pack(side="left")
+        self.sec_value = make_entry(r, "value", width=300, show="•")
+        self.sec_value.pack(side="left", padx=8)
+        make_button(r, "Save secret", self.save_secret, "primary", 110).pack(side="left")
+        self.sec_list = ctk.CTkFrame(b, fg_color="transparent")
+        self.sec_list.pack(fill="x", pady=(6, 0))
+        self.refresh_secrets()
+
         # data
         b = section("🧰 Data & maintenance")
         r = row(b)
@@ -4011,6 +4249,114 @@ class ViewsMixin:
         CFG.save()
         self.toast("Runtime settings saved", "success", 1600)
 
+    def _vault(self):
+        from . import vault as V
+        if not V.available():
+            self.toast("The secrets vault needs the 'cryptography' package - install it from Env Health Check.",
+                       "warning", 5000)
+            return None
+        try:
+            vlt = V.get_vault(VAULT_FILE)
+        except V.VaultError as exc:
+            self.toast(str(exc), "error", 5000)
+            return None
+        if not vlt.unlocked:
+            self.toast("The vault is locked. Lock and unlock PyBaFlow with your master password.", "warning", 4000)
+            return None
+        return vlt
+
+    def refresh_secrets(self):
+        for w in self.sec_list.winfo_children():
+            w.destroy()
+        from . import vault as V
+        if not V.available():
+            make_label(self.sec_list, "Install 'cryptography' (Env Health Check) to use the vault.", 11, muted=True
+                       ).pack(anchor="w")
+            return
+        try:
+            names = V.get_vault(VAULT_FILE).names()
+        except V.VaultError as exc:
+            make_label(self.sec_list, str(exc), 11, muted=True).pack(anchor="w")
+            return
+        if not names:
+            make_label(self.sec_list, "No secrets yet.", 11, muted=True).pack(anchor="w")
+        for n in names:
+            r = ctk.CTkFrame(self.sec_list, fg_color="transparent")
+            r.pack(fill="x", pady=2)
+            make_label(r, f"🔑 {n}", 12, True).pack(side="left")
+            make_label(r, "••••••••", 12, muted=True).pack(side="left", padx=12)
+            make_button(r, "Delete", lambda n=n: self.delete_secret(n), "ghost", 80, height=28).pack(side="right")
+
+    def save_secret(self):
+        vlt = self._vault()
+        if vlt is None:
+            return
+        name, value = self.sec_name.get().strip(), self.sec_value.get()
+        if not value:
+            self.toast("Enter a value for the secret.", "warning")
+            return
+        try:
+            vlt.set(name, value)
+        except Exception as exc:  # noqa: BLE001
+            self.toast(str(exc), "warning", 4000)
+            return
+        self.sec_value.delete(0, "end")
+        self.sec_name.delete(0, "end")
+        self.refresh_secrets()
+        self.toast(f"Secret {name} saved (encrypted)", "success", 2000)
+
+    def delete_secret(self, name):
+        vlt = self._vault()
+        if vlt is None:
+            return
+        if ask_confirm(self, "Delete secret?", f"Scripts that use {name} will stop getting it.", "Delete", True):
+            vlt.delete(name)
+            self.refresh_secrets()
+
+    def edit_holidays(self):
+        if not HOLIDAYS_FILE.exists():
+            HOLIDAYS_FILE.write_text(
+                "# Public holidays for smart schedules ('working day' rules skip these dates).\n"
+                "# One date per line as YYYY-MM-DD; text after # is a note. Islamic holidays move with the\n"
+                "# moon, so update them when they are announced. Examples:\n"
+                "# 2027-01-01  New Year\n# 2027-12-02  UAE National Day\n", encoding="utf-8")
+        open_path(HOLIDAYS_FILE)
+
+    def verify_receipts(self):
+        from . import receipts
+        ok, msg, n = receipts.verify(RECEIPTS_FILE)
+        if n == 0:
+            self.toast("No run receipts yet. One is written after every run.", "info", 3000)
+        else:
+            self.toast(("✅ " if ok else "⚠ TAMPERED: ") + msg, "success" if ok else "error", 6000)
+
+    def check_startup_hooks(self):
+        from . import guard
+
+        def work():
+            hooks = guard.startup_hooks()
+            base_raw = self.db.kv_get("hooks_baseline", "")
+            base = json.loads(base_raw) if base_raw else None
+            if base is None:
+                self.db.kv_set("hooks_baseline", json.dumps(hooks))
+            changed = guard.compare_hooks(base or hooks, hooks)
+            self.after(0, lambda: self._show_hooks(hooks, changed, base is None))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_hooks(self, hooks, changed, first):
+        if changed:
+            names = ", ".join(f"{Path(p).name} ({w})" for p, w in changed[:4])
+            if ask_confirm(self, "Python start-up hooks changed",
+                           f"These run code every time Python starts and changed since the last check: {names}.\n\n"
+                           "If you didn't just install something that explains it, it may be malware "
+                           "(recent PyPI attacks hid this way). Accept the current state as normal?", "Accept as normal"):
+                self.db.kv_set("hooks_baseline", json.dumps(hooks))
+        elif first:
+            self.toast(f"Saved {len(hooks)} start-up hook(s) as the normal state. Future checks compare against it.",
+                       "info", 4000)
+        else:
+            self.toast(f"No changes: {len(hooks)} known start-up hook(s).", "success", 3000)
+
     def save_lock(self):
         try:
             m = int(self.set_lock.get() or 0)
@@ -4038,6 +4384,14 @@ class ViewsMixin:
             self.toast("New password must match and be at least 6 characters.", "warning")
             return
         save_auth(new)
+        from . import vault as V
+        if V.available():
+            try:
+                vlt = V.get_vault(VAULT_FILE)
+                if vlt.exists and (vlt.unlocked or vlt.unlock(old)):
+                    vlt.change_password(new)
+            except Exception as exc:  # noqa: BLE001
+                self.toast(f"Password changed, but the secrets vault could not be re-keyed: {exc}", "error", 7000)
         for e in (self.pw_old, self.pw_new, self.pw_new2):
             e.delete(0, "end")
         self.toast("Master password changed", "success")
@@ -4079,7 +4433,7 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
         "home": ("home", "Overview", "Live stats across all of your automations"),
         "cmd": ("rocket", "Command Center", "Launch, monitor and manage your saved scripts"),
         "builder": ("code", "Script Builder", "Write Python and VBA in a full-featured editor"),
-        "test": ("flask", "Test Run Sandbox", "Validate, lint and test-run safely before you save"),
+        "test": ("flask", "Test Run Sandbox", "Validate, lint and test-run before you save (it is not isolated from your files)"),
         "history": ("clock", "Run History", "Every run with its complete log and output files"),
         "auto": ("timer", "Automation", "Schedules, pipelines and folder watchers"),
         "health": ("pulse", "Env Health Check", "Interpreter and dependency diagnostics"),
@@ -4222,6 +4576,7 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
 
         def build():
             self.locked = True
+            close_vault()
             for w in self.winfo_children():                  # close dialogs so nothing leaks past the lock
                 if isinstance(w, ctk.CTkToplevel):
                     w.destroy()
@@ -4651,6 +5006,8 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
         if self.runner.is_running(filename):
             self.toast(f"{Path(filename).stem} is already running.", "info", 1800)
             return
+        if not self.guard_allows(filename, path, interactive):
+            return
         params = self.script_params(filename)
         if interactive and params and values is None:
             vals = ask_params(self, filename, params, self.db.get_last_params(filename), trigger_file)
@@ -4666,6 +5023,27 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
         if source == "manual":
             self._focus_next = filename
         self.start_run(filename, filename, path, kind, cli, env, source)
+
+    def guard_allows(self, filename: str, path: Path, interactive: bool) -> bool:
+        """Script Guard gate. High-risk scripts need a typed OK once per version (by SHA-256);
+        scheduled / watched runs of an unapproved high-risk script are skipped."""
+        from . import guard
+        try:
+            rep = guard.scan_file(path)
+        except Exception:  # noqa: BLE001
+            return True
+        if rep.level != "high":
+            return True
+        if self.db.kv_get(f"trust:{filename}") == rep.sha256:
+            return True
+        if not interactive:
+            self.toast(f"{filename} was NOT run: Script Guard found high-risk code. Run it by hand once to review.",
+                       "error", 6000)
+            return False
+        if ask_guard(self, filename, rep):
+            self.db.kv_set(f"trust:{filename}", rep.sha256)
+            return True
+        return False
 
     def start_run(self, key, script, path, kind, cli, env, source):
         timeout = int(CFG["run_timeout_s"] or 0)
@@ -4718,6 +5096,16 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
                     ok = False
                 else:
                     try:
+                        from . import guard
+                        rep = guard.scan_file(workspace_dir() / step)
+                        if rep.level == "high" and self.db.kv_get(f"trust:{step}") != rep.sha256:
+                            emit(("log", key, f"   ⛔ {step} skipped: Script Guard found high-risk code. "
+                                              "Run it by hand once to review and approve it.\n", "error"))
+                            ok = False
+                            if p["stop_on_fail"]:
+                                emit(("log", key, "⛔ pipeline stopped\n", "error"))
+                                break
+                            continue
                         path, kind, cli, env = self.prepare_run(step, None, trigger_file)
                         res = self.runner.execute(step, step, path, kind, cli, env, int(CFG["run_timeout_s"] or 0),
                                                   source=f"pipeline:{p['name']}")

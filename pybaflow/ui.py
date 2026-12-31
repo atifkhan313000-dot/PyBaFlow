@@ -4316,7 +4316,8 @@ class ViewsMixin:
         vlt = self._vault()
         if vlt is None:
             return
-        name, value = self.sec_name.get().strip(), self.sec_value.get()
+        name = re.sub(r"[\s\-.]+", "_", self.sec_name.get().strip())    # "test key" -> "test_key"
+        value = self.sec_value.get()
         if not value:
             self.toast("Enter a value for the secret.", "warning")
             return

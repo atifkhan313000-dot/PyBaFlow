@@ -4449,13 +4449,14 @@ else:
 
 class PyBaFlowDashboard(ViewsMixin, BaseRoot):
     NAV_GROUPS = [
-        ("MAIN", [("home", "home", "Overview"), ("cmd", "rocket", "Command Center")]),
+        ("MAIN", [("dev", "code", "Dev View"), ("home", "home", "Overview"), ("cmd", "rocket", "Command Center")]),
         ("BUILD", [("builder", "code", "Script Builder"), ("test", "flask", "Test Run Sandbox")]),
         ("OPERATE", [("history", "clock", "Run History"), ("auto", "timer", "Automation")]),
         ("SYSTEM", [("health", "pulse", "Env Health Check"), ("settings", "gear", "Settings")]),
     ]
     NAV = [(k, title) for _g, items in NAV_GROUPS for k, _i, title in items]
     PAGE_INFO = {
+        "dev": ("code", "Dev View", "Scripts, code, runs and diffs in one place · Ctrl+K for everything · ✨ Ask Claude"),
         "home": ("home", "Overview", "Live stats across all of your automations"),
         "cmd": ("rocket", "Command Center", "Launch, monitor and manage your saved scripts"),
         "builder": ("code", "Script Builder", "Write Python and VBA in a full-featured editor"),
@@ -4660,7 +4661,7 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
         self.setup_content()
         self.ready = True
         self.refresh_scripts(force=True)
-        self._switch_view("home")
+        self._switch_view(CFG["start_view"] if CFG["start_view"] in self.views else "home")
         self.restore_draft()
         if not self._timers_started:
             self._timers_started = True
@@ -4725,7 +4726,8 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
         self.stage.grid_rowconfigure(0, weight=1)
         self.stage.grid_columnconfigure(0, weight=1)
         self.views = {}
-        builders = {"home": self.build_home, "cmd": self.build_cmd, "builder": self.build_builder,
+        from . import devview
+        builders = {"dev": lambda v: devview.build(self, v), "home": self.build_home, "cmd": self.build_cmd, "builder": self.build_builder,
                     "test": self.build_test, "history": self.build_history, "auto": self.build_auto,
                     "health": self.build_health, "settings": self.build_settings}
         for key, fn in builders.items():
@@ -4846,7 +4848,8 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
         self.tb_icon.configure(image=icon_tile(ic, 44))
         self.tb_title.configure(text=title)
         self.tb_sub.configure(text=sub)
-        hook = {"home": self.refresh_home, "cmd": self.refresh_scripts, "history": self.refresh_history,
+        from . import devview
+        hook = {"dev": lambda: devview.refresh(self), "home": self.refresh_home, "cmd": self.refresh_scripts, "history": self.refresh_history,
                 "auto": self.refresh_auto, "health": self.load_health_checks, "settings": self.refresh_settings}.get(name)
         if hook:
             hook()
@@ -4892,7 +4895,9 @@ class PyBaFlowDashboard(ViewsMixin, BaseRoot):
         if not self.ready or self.locked:
             return "break"
         acts = [(f"Go to · {label.strip()}", lambda k=key: self.select_view(k)) for key, label in self.NAV]
-        acts += [("New script", self.new_script_from_cmd), ("Lock now", self.lock_now),
+        from . import devview
+        acts += [("✨ Ask Claude to write a new script", lambda: devview.ask_claude_dialog(self)),
+                 ("New script", self.new_script_from_cmd), ("Lock now", self.lock_now),
                  ("Refresh engine", self.refresh_application), ("Open workspace folder", self.open_workspace),
                  ("Stop all running scripts", self.runner.stop_all),
                  ("Cycle theme", lambda: self.change_theme(list(THEMES)[(list(THEMES).index(CFG["theme"]) + 1) % len(THEMES)])),

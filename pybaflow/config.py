@@ -76,6 +76,7 @@ class Config:
         "snapshot_before_run": True,    # copy the files a run may change, so it can be undone
         "snapshot_max_mb": 200,
         "block_risky_scripts": False,   # True = refuse to run scripts with high-risk findings
+        "start_view": "dev",            # the page PyBaFlow opens on
     }
 
     def __init__(self):

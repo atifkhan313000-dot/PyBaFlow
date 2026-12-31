@@ -11,3 +11,6 @@ Pillow>=10.0
 # plyer         -> desktop notifications when long runs finish
 # tkinterdnd2   -> drag & drop files onto scripts
 # ruff, pyflakes, black -> lint and format in the editor
+
+# for running the tests (python -m pytest):
+# pytest>=7

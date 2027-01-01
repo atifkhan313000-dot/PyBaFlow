@@ -19,6 +19,7 @@ Safety and audit tools (all offline):
     python -m pybaflow explain <run id>
     python -m pybaflow evidence <run id>        # zip: log, receipt, hashes, packages
     python -m pybaflow when "last working day of the month at 18:00"
+    python -m pybaflow doctor [--json]          # check Python, packages, Excel, settings and safety in one go
 
 Script parameters (argparse arguments or '# @param' header lines) are passed as
 --name value. Dashes and underscores are interchangeable (--report-month and
@@ -358,6 +359,13 @@ def cmd_when(args) -> int:
     return 0
 
 
+def cmd_doctor(args) -> int:
+    from . import doctor
+    results = doctor.run_all()
+    print(doctor.report(results, as_json=args.json))
+    return doctor.exit_code(results)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="pybaflow", description=f"{APP_NAME}: run your Python and VBA automations.",
                                  allow_abbrev=False)
@@ -399,6 +407,8 @@ def build_parser() -> argparse.ArgumentParser:
     w = sub.add_parser("when", help="test a plain-English schedule and show the next run times")
     w.add_argument("rule", nargs="+")
     w.add_argument("-n", type=int, default=5)
+    dr = sub.add_parser("doctor", help="check Python, packages, Excel, settings and safety; says how to fix problems")
+    dr.add_argument("--json", action="store_true", help="print the results as JSON")
     h = sub.add_parser("history", help="show recent runs")
     h.add_argument("-n", type=int, default=20, help="how many runs to show")
     h.add_argument("--script", default=None, help="only this script")
@@ -424,4 +434,5 @@ def main(argv: list | None = None) -> int:
         return 0
     return {"list": cmd_list, "params": cmd_params, "history": cmd_history, "scan": cmd_scan,
             "check-package": cmd_check_package, "hooks": cmd_hooks, "receipts": cmd_receipts, "undo": cmd_undo,
-            "diff": cmd_diff, "explain": cmd_explain, "when": cmd_when, "evidence": cmd_evidence}[args.cmd](args)
+            "diff": cmd_diff, "explain": cmd_explain, "when": cmd_when, "evidence": cmd_evidence,
+            "doctor": cmd_doctor}[args.cmd](args)
